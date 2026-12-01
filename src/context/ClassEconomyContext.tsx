@@ -23,7 +23,6 @@ import {
   logTransactionToFirestore,
   saveTeacherToFirestore,
   getTeacherFromFirestore,
-  updateTeacherPasswordInFirestore,
   isClassCodeTakenInFirestore,
   subscribeToClass,
   subscribeToStudents,
@@ -53,8 +52,25 @@ import {
   resetScheduledScenarioToPending,
   runAtomicUndoSettlement,
   updateClassFieldsInFirestore,
-  runAtomicStudentCouponRequest
+  runAtomicStudentCouponRequest,
+  auth,
+  isSuperAdminUser,
+  SUPER_ADMIN_EMAIL,
+  waitForAuthReady,
+  signOutAll,
+  signInTeacherAccount,
+  createTeacherAccount,
+  changeOwnPassword,
+  sendTeacherPasswordReset,
+  signInSuperAdmin,
+  joinClassAsStudent,
+  getMyStudentMembership,
+  saveTeacherProfile,
+  getClassStudentPins,
+  migrateClassPinsToSecrets,
+  TeacherProfile
 } from '../lib/firebase';
+import { onAuthStateChanged, signInAnonymously, User } from 'firebase/auth';
 
 export const MAX_STOCKS = 15;
 export const MAX_SCHEDULED_SCENARIOS = 5;
@@ -109,7 +125,7 @@ interface ClassEconomyContextType {
   getAvailableStudentsForClass: (targetClassCode?: string) => Promise<Student[]>;
   getSavedTeacherAccounts: () => TeacherAccount[];
   quickLoginTeacher: (teacher: TeacherAccount) => Promise<void>;
-  quickLoginStudent: (studentId: string, targetClassCode?: string) => Promise<void>;
+  quickLoginStudent: (studentId: string, targetClassCode?: string) => Promise<{ success: boolean; message?: string }>;
   isSuperAdminSession: boolean;
   loginSuperAdmin: (email: string, password: string) => Promise<{ success: boolean; message?: string }>;
   impersonateClassAsTeacher: (target: {
@@ -321,7 +337,7 @@ export function sanitizeStudent(s: any): Student {
     number: isNaN(num) ? 1 : num,
     name: String(s?.name || '학생'),
     username: s?.username || `student_${String(isNaN(num) ? 1 : num).padStart(2, '0')}`,
-    pin: s?.pin !== undefined && s?.pin !== null && String(s?.pin).trim() !== '' ? String(s?.pin).trim() : '1234',
+    pin: s?.pin !== undefined && s?.pin !== null && String(s?.pin).trim() !== '' ? String(s?.pin).trim() : '',
     cash: parsedCash,
     savings: parsedSavings,
     debt: parsedDebt,
@@ -362,8 +378,14 @@ export function sanitizeStudent(s: any): Student {
  * Monotonic merge guard: protects newer committed balance versions against stale snapshots
  * while preserving legitimate non-balance profile edits (PIN/coupon confirmations).
  */
+/** Server snapshots never contain PINs (they live in the teacher-only secrets); keep the one we know. */
+function keepKnownPin(existing: Student | undefined, incoming: Student): Student {
+  if (existing && existing.pin && !incoming.pin) return { ...incoming, pin: existing.pin };
+  return incoming;
+}
+
 function mergeStudentKeepingNewerBalance(existing: Student | undefined, incomingRaw: Student): Student {
-  const incoming = sanitizeStudent(incomingRaw);
+  const incoming = keepKnownPin(existing, sanitizeStudent(incomingRaw));
   if (!existing) return incoming;
 
   const existingVer = existing.balanceVersion || 0;
@@ -401,7 +423,7 @@ function upsertStudentInList(students: Student[], updated: Student): Student[] {
   const safeUpdated = sanitizeStudent(updated);
   const exists = students.some(s => s.id === safeUpdated.id);
   if (exists) {
-    return students.map(s => (s.id === safeUpdated.id ? safeUpdated : s));
+    return students.map(s => (s.id === safeUpdated.id ? keepKnownPin(s, safeUpdated) : s));
   }
   return [...students, safeUpdated];
 }
@@ -435,6 +457,18 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   const [state, setState] = useState<ClassEconomyState>(() => {
     localStorage.removeItem('kidsrich_school_state');
+    // Earlier versions kept teacher passwords in plain text in this browser: remove them
+    try {
+      localStorage.removeItem('kidsrich_teachers');
+      ['kidsrich_auth_teacher'].forEach(k => {
+        const raw = localStorage.getItem(k) || sessionStorage.getItem(k);
+        if (raw && raw.includes('"password"')) {
+          const { password: _pw, ...rest } = JSON.parse(raw);
+          localStorage.setItem(k, JSON.stringify(rest));
+          sessionStorage.setItem(k, JSON.stringify(rest));
+        }
+      });
+    } catch (e) {}
     const urlParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     const urlCode = urlParams ? normalizeClassCode(urlParams.get('class') || urlParams.get('code') || '') : '';
     const savedRole = (sessionStorage.getItem('kidsrich_auth_role') || localStorage.getItem('kidsrich_auth_role')) as UserRole;
@@ -492,17 +526,9 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
     return null;
   });
-  const [isSuperAdminSession, setIsSuperAdminSession] = useState<boolean>(() => {
-    try {
-      return (
-        sessionStorage.getItem('kidsrich_super_admin_session') === 'true' ||
-        sessionStorage.getItem('kidsrich_auth_role') === 'super_admin' ||
-        localStorage.getItem('kidsrich_auth_role') === 'super_admin'
-      );
-    } catch {
-      return false;
-    }
-  });
+  const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
+  // Super-admin rights come only from a verified Firebase Auth session (never from browser storage)
+  const isSuperAdminSession = isSuperAdminUser(authUser);
   const [isCloudConnected, setIsCloudConnected] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(new Date());
@@ -653,6 +679,61 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
   };
 
+  // Firebase Auth bootstrap: restore the server session and drop any role that the session does not prove
+  useEffect(() => {
+    let cancelled = false;
+    const unsub = onAuthStateChanged(auth, (u) => setAuthUser(u));
+    (async () => {
+      let u = await waitForAuthReady();
+      const savedRole = role;
+      if (savedRole === 'teacher' && (!u || u.isAnonymous)) {
+        resetToGuest();
+      } else if (savedRole === 'super_admin' && !isSuperAdminUser(u)) {
+        resetToGuest();
+      } else if (savedRole === 'student') {
+        const joinedAs = u && u.isAnonymous ? await getMyStudentMembership(stateRef.current.classCode) : null;
+        if (!joinedAs || joinedAs !== currentStudentId) resetToGuest();
+      } else if (savedRole === 'teacher') {
+        void loadTeacherPins(stateRef.current.classCode);
+      }
+      if (!u && !cancelled) {
+        // Reading class settings / the login roster needs at least an anonymous session
+        try { u = (await signInAnonymously(auth)).user; } catch (e) { console.warn('anonymous sign-in failed:', e); }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** Teacher-only: load PINs from the secrets sub-collection (migrating legacy PIN fields once). */
+  const pinsMigratedRef = useRef<Set<string>>(new Set());
+  const classSeedAttemptedRef = useRef<Set<string>>(new Set());
+  const loadTeacherPins = async (classCode: string) => {
+    if (!classCode) return;
+    const pins = pinsMigratedRef.current.has(classCode)
+      ? await getClassStudentPins(classCode)
+      : await migrateClassPinsToSecrets(classCode);
+    pinsMigratedRef.current.add(classCode);
+    if (Object.keys(pins).length === 0) return;
+    setState(prev => prev.classCode !== classCode ? prev : {
+      ...prev,
+      students: prev.students.map(st => (pins[st.id] ? { ...st, pin: pins[st.id] } : st))
+    });
+  };
+
+  const resetToGuest = () => {
+    setRole('guest');
+    setCurrentStudentId('');
+    setCurrentTeacher(null);
+    try {
+      ['kidsrich_auth_role', 'kidsrich_auth_student_id', 'kidsrich_auth_student_account', 'kidsrich_auth_teacher', 'kidsrich_super_admin_session']
+        .forEach(k => { sessionStorage.removeItem(k); localStorage.removeItem(k); });
+    } catch (e) {}
+  };
+
   // Persistent authentication across both sessionStorage and localStorage
   useEffect(() => {
     sessionStorage.setItem('kidsrich_auth_role', role);
@@ -677,75 +758,20 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
   }, [role, currentStudentId, currentTeacher]);
 
   // Return all detected saved teacher accounts on this device for one-click recovery
-  const getSavedTeacherAccounts = (): TeacherAccount[] => {
-    const list: TeacherAccount[] = [];
-    const seen = new Set<string>();
-
-    const addAccount = (acc: any) => {
-      if (!acc) return;
-      const key = `${acc.email || ''}_${acc.teacherId || ''}_${acc.classCode || ''}`.toLowerCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      list.push({
-        teacherId: acc.teacherId || (acc.email ? acc.email.replace(/[@.]/g, '_') : 'teacher_main'),
-        name: acc.name || '담당 선생님',
-        email: acc.email || 'teacher@school.kr',
-        password: acc.password || '',
-        schoolName: acc.schoolName || '',
-        grade: acc.grade || '',
-        classNum: acc.classNum || '',
-        classCode: acc.classCode || state.classCode || 'C-10001',
-        className: acc.className || state.className || '우리반',
-        createdAt: acc.createdAt || new Date().toISOString()
-      });
-    };
-
-    // 1. Check local registered teachers
-    try {
-      const savedTeachersStr = localStorage.getItem('kidsrich_teachers');
-      if (savedTeachersStr) {
-        const parsed = JSON.parse(savedTeachersStr);
-        if (Array.isArray(parsed)) {
-          parsed.forEach(addAccount);
-        }
-      }
-    } catch (e) {}
-
-    // 2. Check current/last auth teacher
-    try {
-      const authStr = localStorage.getItem('kidsrich_auth_teacher') || sessionStorage.getItem('kidsrich_auth_teacher');
-      if (authStr) {
-        addAccount(JSON.parse(authStr));
-      }
-    } catch (e) {}
-
-    // 3. Check current state teacher info
-    if (state.teacherName || state.teacherEmail) {
-      addAccount({
-        teacherId: (state.teacherEmail || 'teacher').replace(/[@.]/g, '_'),
-        name: state.teacherName || '담당 선생님',
-        email: state.teacherEmail || 'teacher@school.kr',
-        classCode: state.classCode || 'C-10001',
-        className: state.className || '우리반'
-      });
-    }
-
-    // 4. Default fallback teacher account if list is empty
-    if (list.length === 0) {
-      addAccount({
-        teacherId: 'teacher_main',
-        name: '선생님',
-        email: 'teacher@school.kr',
-        classCode: state.classCode || 'C-10001',
-        className: state.className || '우리반'
-      });
-    }
-
-    return list;
-  };
+  // Accounts now live in Firebase Auth (log in from any device); nothing password-like is kept in the browser.
+  const getSavedTeacherAccounts = (): TeacherAccount[] => [];
 
   // Instant one-click teacher login with strict class isolation
   const quickLoginTeacher = async (teacher: TeacherAccount) => {
+    const u = auth.currentUser;
+    const allowed = !!u && !u.isAnonymous && (isSuperAdminUser(u) || (!!teacher.uid && teacher.uid === u.uid));
+    if (!allowed) {
+      setLastActionError('교사 아이디와 비밀번호로 다시 로그인해 주세요.');
+      return;
+    }
+    // Never keep a password in browser storage
+    const { password: _pw, ...safeTeacher } = teacher as any;
+    teacher = safeTeacher as TeacherAccount;
     const targetCode = normalizeClassCode(teacher.classCode) || stateRef.current.classCode || 'C-10001';
     const switchedClass = normalizeClassCode(stateRef.current.classCode) !== targetCode;
 
@@ -811,16 +837,20 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       return newState;
     });
     setRole('teacher');
+    void loadTeacherPins(targetCode);
   };
 
   // Instant one-click student login
-  const quickLoginStudent = async (studentId: string, targetClassCode?: string) => {
+  // Resume a student session on this browser (only if it already proved the PIN for that student)
+  const quickLoginStudent = async (studentId: string, targetClassCode?: string): Promise<{ success: boolean; message?: string }> => {
     const effectiveCode = normalizeClassCode(targetClassCode) || normalizeClassCode(state.classCode) || 'C-10001';
-    let candidateList = await getAvailableStudentsForClass(effectiveCode);
-    let matched = candidateList.find(s => s.id === studentId || String(s.number) === studentId);
-    if (!matched) {
-      matched = candidateList[0] || initialStudents[0];
+    const joinedAs = await getMyStudentMembership(effectiveCode);
+    if (!joinedAs || joinedAs !== studentId) {
+      return { success: false, message: '이름(번호)과 PIN을 입력해 다시 로그인해 주세요.' };
     }
+    const candidateList = await getAvailableStudentsForClass(effectiveCode);
+    const matched = candidateList.find(s => s.id === studentId);
+    if (!matched) return { success: false, message: '학생 정보를 찾을 수 없습니다.' };
     const safeMatched = sanitizeStudent(matched);
     setState(prev => {
       const nextStudents = upsertStudentInList(
@@ -828,39 +858,21 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         safeMatched
       );
       syncStudentAccountCache(effectiveCode, nextStudents, safeMatched);
-      return {
-        ...prev,
-        classCode: effectiveCode,
-        students: nextStudents
-      };
+      return { ...prev, classCode: effectiveCode, students: nextStudents };
     });
     setCurrentStudentId(safeMatched.id);
-    sessionStorage.setItem('kidsrich_auth_student_id', safeMatched.id);
-    localStorage.setItem('kidsrich_auth_student_id', safeMatched.id);
-    sessionStorage.setItem('kidsrich_auth_student_account', JSON.stringify(safeMatched));
-    localStorage.setItem('kidsrich_auth_student_account', JSON.stringify(safeMatched));
-    sessionStorage.setItem('kidsrich_auth_role', 'student');
-    localStorage.setItem('kidsrich_auth_role', 'student');
     setRole('student');
+    return { success: true };
   };
 
-  const SUPER_ADMIN_EMAIL = 'skyhwg0516@gmail.com';
-  const SUPER_ADMIN_PASSWORD = 'dnjsrb0516!!@';
-
   const loginSuperAdmin = async (email: string, password: string): Promise<{ success: boolean; message?: string }> => {
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail || !password) {
+    if (!email.trim() || !password) {
       return { success: false, message: '통합 관리자 아이디(이메일)와 비밀번호를 모두 입력해 주세요.' };
     }
-    if (cleanEmail !== SUPER_ADMIN_EMAIL || password !== SUPER_ADMIN_PASSWORD) {
-      return { success: false, message: '통합 관리자 아이디 또는 비밀번호가 일치하지 않습니다.' };
-    }
-    setIsSuperAdminSession(true);
-    try {
-      sessionStorage.setItem('kidsrich_super_admin_session', 'true');
-      sessionStorage.setItem('kidsrich_auth_role', 'super_admin');
-      localStorage.setItem('kidsrich_auth_role', 'super_admin');
-    } catch (e) {}
+    const res = await signInSuperAdmin(email, password);
+    if (!res.ok) return { success: false, message: res.error || res.info };
+    setCurrentTeacher(null);
+    setCurrentStudentId('');
     setRole('super_admin');
     return { success: true };
   };
@@ -877,10 +889,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     password?: string;
     createdAt?: string;
   }) => {
-    setIsSuperAdminSession(true);
-    try {
-      sessionStorage.setItem('kidsrich_super_admin_session', 'true');
-    } catch (e) {}
+    if (!isSuperAdminUser(auth.currentUser)) return;
     const teacherObj: TeacherAccount = {
       teacherId: target.teacherId || (target.email || `admin_${target.classCode}`).replace(/[@.]/g, '_'),
       name: target.name || '선생님',
@@ -888,7 +897,6 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       schoolName: target.schoolName || '',
       grade: target.grade || '',
       classNum: target.classNum || '',
-      password: target.password || '',
       classCode: normalizeClassCode(target.classCode) || 'C-10001',
       className: target.className || '우리반',
       createdAt: target.createdAt || new Date().toISOString()
@@ -897,109 +905,27 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
   };
 
   const returnToSuperAdmin = () => {
-    if (!isSuperAdminSession && sessionStorage.getItem('kidsrich_super_admin_session') !== 'true') return;
-    setIsSuperAdminSession(true);
-    try {
-      sessionStorage.setItem('kidsrich_auth_role', 'super_admin');
-      localStorage.setItem('kidsrich_auth_role', 'super_admin');
-    } catch (e) {}
+    if (!isSuperAdminUser(auth.currentUser)) return;
     setRole('super_admin');
   };
 
   const loginTeacher = async (emailOrId: string, password?: string): Promise<{ success: boolean; message?: string }> => {
-    if (!emailOrId.trim()) {
-      return { success: false, message: '교사 아이디, 이메일, 성함 또는 학급 코드를 입력해 주세요.' };
-    }
     const cleanId = emailOrId.trim();
-    const lowerCleanId = cleanId.toLowerCase();
-
-    // Super Admin fast login if using Super Admin credentials
-    if (lowerCleanId === SUPER_ADMIN_EMAIL) {
-      if (password === SUPER_ADMIN_PASSWORD) {
-        return await loginSuperAdmin(cleanId, password);
-      }
-      return { success: false, message: '통합 관리자 비밀번호가 일치하지 않습니다.' };
+    if (!cleanId || !password) {
+      return { success: false, message: '교사 아이디(또는 이메일)와 비밀번호를 모두 입력해 주세요.' };
     }
-
-    // 1. Check cloud firestore first (if quota allows)
-    let teacherDoc: TeacherAccount | null = null;
-    try {
-      teacherDoc = await getTeacherFromFirestore(cleanId);
-      if (!teacherDoc && cleanId !== lowerCleanId) {
-        teacherDoc = await getTeacherFromFirestore(lowerCleanId);
-      }
-    } catch (e) {
-      console.warn('Firestore getTeacher error:', e);
+    if (cleanId.toLowerCase() === SUPER_ADMIN_EMAIL) {
+      return loginSuperAdmin(cleanId, password);
     }
-
-    if (teacherDoc) {
-      if (password && teacherDoc.password && teacherDoc.password !== password) {
-        return { success: false, message: '비밀번호가 일치하지 않습니다. [비밀번호 찾기]를 이용해 주세요.' };
-      }
-      await quickLoginTeacher(teacherDoc);
-      return { success: true };
+    const res = await signInTeacherAccount(cleanId, password);
+    if (!res.ok || !res.profile) {
+      return { success: false, message: res.error || '아이디 또는 비밀번호가 일치하지 않습니다.' };
     }
-
-    // 2. Check local registered teachers
-    const savedTeachersStr = localStorage.getItem('kidsrich_teachers');
-    const localTeachers: TeacherAccount[] = savedTeachersStr ? JSON.parse(savedTeachersStr) : [];
-    
-    let localTeacher = localTeachers.find(t => 
-      (t.email && t.email.toLowerCase() === lowerCleanId) ||
-      (t.teacherId && t.teacherId.toLowerCase() === lowerCleanId) ||
-      (t.name && t.name.trim().toLowerCase() === lowerCleanId) ||
-      (t.classCode && t.classCode.toLowerCase() === lowerCleanId) ||
-      (t.name && lowerCleanId.includes(t.name.trim().toLowerCase()))
-    );
-
-    // 3. Fallback to state teacher info (e.g. from kids_economy_v1)
-    if (!localTeacher && (
-      (state.teacherEmail && state.teacherEmail.toLowerCase() === lowerCleanId) ||
-      (state.teacherName && state.teacherName.toLowerCase() === lowerCleanId) ||
-      (state.classCode && state.classCode.toLowerCase() === lowerCleanId) ||
-      lowerCleanId === 'admin' ||
-      lowerCleanId === 'teacher' ||
-      lowerCleanId === '선생님' ||
-      lowerCleanId === '교사'
-    )) {
-      localTeacher = {
-        teacherId: (state.teacherEmail || 'teacher').replace(/[@.]/g, '_'),
-        name: state.teacherName || '선생님',
-        email: state.teacherEmail || 'teacher@school.kr',
-        className: state.className || '우리반',
-        classCode: state.classCode || 'C-10001',
-        schoolName: '',
-        grade: '',
-        classNum: '',
-        password: password || '',
-        createdAt: new Date().toISOString()
-      };
-      localTeachers.push(localTeacher);
-      try {
-        localStorage.setItem('kidsrich_teachers', JSON.stringify(localTeachers));
-      } catch (e) {}
+    if (!res.profile.classCode) {
+      return { success: false, message: '이 계정에 연결된 학급이 없습니다. 통합 관리자에게 문의해 주세요.' };
     }
-
-    // 4. If single teacher exists on this device and user typed something close
-    if (!localTeacher && localTeachers.length === 1) {
-      const onlyTeacher = localTeachers[0];
-      if (!password || !onlyTeacher.password || onlyTeacher.password === password) {
-        localTeacher = onlyTeacher;
-      }
-    }
-
-    if (localTeacher) {
-      if (password && localTeacher.password && localTeacher.password !== password) {
-        return { success: false, message: '비밀번호가 일치하지 않습니다. [비밀번호 찾기]를 이용해 주세요.' };
-      }
-      await quickLoginTeacher(localTeacher);
-      return { success: true };
-    }
-
-    return { 
-      success: false, 
-      message: '등록된 교사 계정을 찾을 수 없습니다. 아이디, 성함 또는 학급 코드를 확인하시거나 아래 [내 계정 찾기]를 확인해 주세요.' 
-    };
+    await quickLoginTeacher(res.profile);
+    return { success: true };
   };
 
   const updateTeacherProfile = async (profile: {
@@ -1016,35 +942,32 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     const cleanName = profile.name.trim();
     const cleanEmail = profile.email?.trim() || currentTeacher?.email || state.teacherEmail || '';
 
+    if (profile.password !== undefined && profile.password.trim() !== '') {
+      const pw = await changeOwnPassword(profile.password);
+      if (!pw.ok) return { success: false, message: pw.error };
+    }
+
     const updatedTeacher: TeacherAccount = {
-      teacherId: currentTeacher?.teacherId || cleanEmail.replace(/[@.]/g, '_') || 'teacher_main',
+      uid: currentTeacher?.uid,
+      teacherId: currentTeacher?.teacherId || cleanEmail || 'teacher_main',
       name: cleanName,
       email: cleanEmail,
       schoolName: profile.schoolName !== undefined ? profile.schoolName.trim() : currentTeacher?.schoolName,
       grade: profile.grade !== undefined ? profile.grade.trim() : currentTeacher?.grade,
       classNum: profile.classNum !== undefined ? profile.classNum.trim() : currentTeacher?.classNum,
-      password: profile.password !== undefined ? profile.password : currentTeacher?.password,
       classCode: currentTeacher?.classCode || state.classCode,
       className: currentTeacher?.className || state.className,
       createdAt: currentTeacher?.createdAt || new Date().toISOString()
     };
 
     setCurrentTeacher(updatedTeacher);
-    sessionStorage.setItem('kidsrich_auth_teacher', JSON.stringify(updatedTeacher));
-
-    // Save to Firestore teachers collection
-    await saveTeacherToFirestore(updatedTeacher);
-
-    // Save to local teachers
-    const savedTeachersStr = localStorage.getItem('kidsrich_teachers');
-    const localTeachers: TeacherAccount[] = savedTeachersStr ? JSON.parse(savedTeachersStr) : [];
-    const idx = localTeachers.findIndex(t => t.teacherId === updatedTeacher.teacherId || t.email === cleanEmail);
-    if (idx >= 0) {
-      localTeachers[idx] = updatedTeacher;
-    } else {
-      localTeachers.push(updatedTeacher);
+    if (updatedTeacher.uid) {
+      try {
+        await saveTeacherProfile(updatedTeacher as TeacherProfile);
+      } catch (err) {
+        return { success: false, message: '프로필을 서버에 저장하지 못했습니다. 인터넷 연결을 확인해 주세요.' };
+      }
     }
-    localStorage.setItem('kidsrich_teachers', JSON.stringify(localTeachers));
 
     // Update state and class in Firestore
     setState(prev => {
@@ -1074,9 +997,12 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       return { success: false, message: '성함과 이메일은 필수 입력 항목입니다.' };
     }
     const cleanEmail = email.trim();
-    const existing = await getTeacherFromFirestore(cleanEmail);
-    if (existing) {
-      return { success: false, message: '이미 등록된 이메일/아이디입니다. 로그인해 주세요.' };
+    if (!password || password.length < 6) {
+      return { success: false, message: '비밀번호는 6자 이상으로 정해 주세요.' };
+    }
+    // Class-code lookups need at least an anonymous session
+    if (!auth.currentUser) {
+      try { await signInAnonymously(auth); } catch (err) {}
     }
 
     // Ensure unique classCode so another teacher's class data cannot be overwritten or leaked
@@ -1111,25 +1037,19 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
     const assignedClassName = className?.trim() || '우리반';
 
-    const newTeacher: TeacherAccount = {
-      teacherId: cleanEmail.replace(/[@.]/g, '_'),
+    const created = await createTeacherAccount(cleanEmail, password, {
       name: name.trim(),
       email: cleanEmail,
-      password: password || '',
       schoolName: schoolName?.trim() || '',
       grade: grade?.trim() || '',
       classNum: classNum?.trim() || '',
       classCode: assignedCode,
-      className: assignedClassName,
-      createdAt: new Date().toISOString()
-    };
-
-    // Save to Firestore & LocalStorage
-    await saveTeacherToFirestore(newTeacher);
-    const savedTeachersStr = localStorage.getItem('kidsrich_teachers');
-    const localTeachers: TeacherAccount[] = savedTeachersStr ? JSON.parse(savedTeachersStr) : [];
-    localTeachers.push(newTeacher);
-    localStorage.setItem('kidsrich_teachers', JSON.stringify(localTeachers));
+      className: assignedClassName
+    });
+    if (!created.ok || !created.profile) {
+      return { success: false, message: created.error || '회원가입에 실패했습니다.' };
+    }
+    const newTeacher: TeacherAccount = created.profile;
 
     // Seed clean initial students for the brand-new isolated class
     const safePrefix = assignedCode.replace(/[^a-zA-Z0-9]/g, '_');
@@ -1153,7 +1073,6 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     try {
       localStorage.setItem('kidsrich_students_' + assignedCode, JSON.stringify(initialSeedStudents));
     } catch (e) {}
-    saveMultipleStudentsToFirestore(assignedCode, initialSeedStudents).catch(console.warn);
 
     // Initialize strictly isolated class state from initialClassState (never inherit previous teacher's rounds/transactions)
     const freshIsolatedState: ClassEconomyState = {
@@ -1172,7 +1091,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(freshIsolatedState));
     } catch (e) {}
-    syncClassToFirestore(freshIsolatedState).catch(console.warn);
+    // The class doc (with ownerUid) must exist before students/PINs can be written under it
+    await syncClassToFirestore(freshIsolatedState, { ownerUid: newTeacher.uid });
+    await saveMultipleStudentsToFirestore(assignedCode, initialSeedStudents);
+    pinsMigratedRef.current.add(assignedCode);
     setState(freshIsolatedState);
 
     setCurrentTeacher(newTeacher);
@@ -1180,127 +1102,26 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     return { success: true };
   };
 
+  // Password reset: Firebase e-mails a reset link (only the mailbox owner can change the password)
   const verifyTeacherForPasswordReset = async (
     teacherIdOrEmail: string,
-    schoolName: string,
-    grade: string,
-    classNum: string
+    _schoolName?: string,
+    _grade?: string,
+    _classNum?: string
   ): Promise<{ success: boolean; teacher?: TeacherAccount; message?: string }> => {
     if (!teacherIdOrEmail.trim()) {
-      return { success: false, message: '선생님 아이디 또는 이메일을 입력해주세요.' };
+      return { success: false, message: '가입한 이메일 주소를 입력해 주세요.' };
     }
-    if (!schoolName.trim()) {
-      return { success: false, message: '소속 학교명을 입력해주세요.' };
-    }
-    if (!grade.trim()) {
-      return { success: false, message: '학년을 입력해주세요.' };
-    }
-    if (!classNum.trim()) {
-      return { success: false, message: '반을 입력해주세요.' };
-    }
-
-    const cleanId = teacherIdOrEmail.trim();
-    // 1. Fetch from Firestore
-    let teacher: TeacherAccount | null = await getTeacherFromFirestore(cleanId);
-
-    // 2. If not found in Firestore, check LocalStorage
-    if (!teacher) {
-      const savedTeachersStr = localStorage.getItem('kidsrich_teachers');
-      const localTeachers: TeacherAccount[] = savedTeachersStr ? JSON.parse(savedTeachersStr) : [];
-      teacher = localTeachers.find(t =>
-        (t.email && t.email.toLowerCase() === cleanId.toLowerCase()) ||
-        (t.teacherId && t.teacherId.toLowerCase() === cleanId.toLowerCase())
-      ) || null;
-    }
-
-    if (!teacher) {
-      return { success: false, message: '일치하는 교사 아이디(또는 이메일)를 찾을 수 없습니다.' };
-    }
-
-    // 3. Verification check:
-    // 3-1. School Name check (flexible match: ignore spaces and common suffixes)
-    const normInputSchool = schoolName.replace(/\s+/g, '').replace(/(초등학교|초등|학교|초)$/, '').toLowerCase();
-    const normSavedSchool = (teacher.schoolName || '').replace(/\s+/g, '').replace(/(초등학교|초등|학교|초)$/, '').toLowerCase();
-
-    // If teacher hasn't set schoolName yet or input matches
-    const schoolMatched = !normSavedSchool ||
-      normSavedSchool === normInputSchool ||
-      normSavedSchool.includes(normInputSchool) ||
-      normInputSchool.includes(normSavedSchool);
-
-    if (!schoolMatched) {
-      return { success: false, message: '등록된 소속 학교 정보와 일치하지 않습니다.' };
-    }
-
-    // 3-2. Grade check (numeric match, falls back to className e.g. "6학년 1반")
-    const normInputGrade = grade.replace(/[^0-9]/g, '');
-    const normSavedGrade = (teacher.grade || '').replace(/[^0-9]/g, '') ||
-      ((teacher.className || '').match(/(\d+)\s*학년/)?.[1] || '');
-
-    if (normSavedGrade && normInputGrade && normSavedGrade !== normInputGrade) {
-      return { success: false, message: '등록된 담당 학년 정보와 일치하지 않습니다.' };
-    }
-
-    // 3-3. Class number check (numeric match, falls back to className e.g. "6학년 1반")
-    const normInputClass = classNum.replace(/[^0-9]/g, '');
-    const normSavedClass = (teacher.classNum || '').replace(/[^0-9]/g, '') ||
-      ((teacher.className || '').match(/(\d+)\s*반/)?.[1] || '');
-
-    if (normSavedClass && normInputClass && normSavedClass !== normInputClass) {
-      return { success: false, message: '등록된 담당 반 정보와 일치하지 않습니다.' };
-    }
-
-    return {
-      success: true,
-      teacher: teacher,
-      message: '교사 본인 확인이 성공적으로 완료되었습니다.'
-    };
+    const res = await sendTeacherPasswordReset(teacherIdOrEmail);
+    return { success: res.ok, message: res.message };
   };
 
+  // Passwords can no longer be overwritten without proving identity: use the e-mail reset link instead.
   const resetTeacherPassword = async (
-    teacherIdOrEmail: string,
-    newPassword: string
+    _teacherIdOrEmail: string,
+    _newPassword: string
   ): Promise<{ success: boolean; message?: string }> => {
-    if (!teacherIdOrEmail.trim()) {
-      return { success: false, message: '교사 아이디 정보가 누락되었습니다.' };
-    }
-    if (!newPassword.trim()) {
-      return { success: false, message: '새로 설정할 비밀번호를 입력해주세요.' };
-    }
-
-    const cleanId = teacherIdOrEmail.trim();
-    const cleanPass = newPassword.trim();
-
-    // 1. Update in Firestore
-    await updateTeacherPasswordInFirestore(cleanId, cleanPass);
-
-    // 2. Update in LocalStorage
-    const savedTeachersStr = localStorage.getItem('kidsrich_teachers');
-    const localTeachers: TeacherAccount[] = savedTeachersStr ? JSON.parse(savedTeachersStr) : [];
-    const idx = localTeachers.findIndex(t =>
-      (t.email && t.email.toLowerCase() === cleanId.toLowerCase()) ||
-      (t.teacherId && t.teacherId.toLowerCase() === cleanId.toLowerCase())
-    );
-
-    if (idx >= 0) {
-      localTeachers[idx].password = cleanPass;
-      localStorage.setItem('kidsrich_teachers', JSON.stringify(localTeachers));
-    }
-
-    // 3. Update currentTeacher if active
-    if (currentTeacher && (
-      (currentTeacher.email && currentTeacher.email.toLowerCase() === cleanId.toLowerCase()) ||
-      (currentTeacher.teacherId && currentTeacher.teacherId.toLowerCase() === cleanId.toLowerCase())
-    )) {
-      const updated = { ...currentTeacher, password: cleanPass };
-      setCurrentTeacher(updated);
-      sessionStorage.setItem('kidsrich_auth_teacher', JSON.stringify(updated));
-    }
-
-    return {
-      success: true,
-      message: '비밀번호가 성공적으로 변경되었습니다. 새 비밀번호로 로그인해 주세요.'
-    };
+    return { success: false, message: '비밀번호는 [비밀번호 찾기]에서 재설정 메일로 변경해 주세요.' };
   };
 
   // Helper to get all students for a class with multi-tier storage fallback
@@ -1309,6 +1130,9 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     const effectiveClassCode = inputClassCode || normalizeClassCode(state.classCode) || 'C-10001';
 
     let candidateList: Student[] = [];
+    if (!auth.currentUser) {
+      try { await signInAnonymously(auth); } catch (err) {}
+    }
 
     // Tier 1: Live Firestore (only if quota is not exceeded)
     try {
@@ -1381,34 +1205,6 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       let matchedRaw = matchStudentIdentifier(candidateList, rawCleanId);
 
-      // Automatic numbered student fallback:
-      // If student enters student number (e.g. 1 to 50, like '1', '01', '1번', '20번')
-      // and this number is not yet in candidateList (e.g. offline mode, quota exceeded, or custom class size):
-      const digitsOnly = rawCleanId.replace(/[^0-9]/g, '');
-      const parsedNum = digitsOnly ? parseInt(digitsOnly, 10) : null;
-      if (!matchedRaw && parsedNum !== null && !isNaN(parsedNum) && parsedNum >= 1 && parsedNum <= 50) {
-        const numStr = String(parsedNum).padStart(2, '0');
-        const autoStudent: Student = {
-          id: `student_${effectiveClassCode.replace(/[^a-zA-Z0-9]/g, '_')}_${parsedNum}`,
-          number: parsedNum,
-          name: `${parsedNum}번 학생`,
-          username: `student_${numStr}`,
-          pin: '1234',
-          cash: 30000,
-          savings: 0,
-          debt: 0,
-          stockShares: {},
-          couponsOwned: [],
-          isPinChanged: false,
-          isOnline: true,
-          pinResetRequested: false,
-          recentActivity: '학생 로그인 접속',
-          lastActive: '방금 전'
-        };
-        matchedRaw = autoStudent;
-        candidateList = [...candidateList, autoStudent];
-      }
-
       if (!matchedRaw) {
         return {
           success: false,
@@ -1418,11 +1214,6 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       const matched = sanitizeStudent(matchedRaw);
 
-      // Expected PIN (default: 1234 if not set)
-      const expectedPin = (matched.pin !== undefined && matched.pin !== null && String(matched.pin).trim() !== '')
-        ? normalizeFullWidthDigits(String(matched.pin)).trim()
-        : '1234';
-
       const inputPin = normalizeFullWidthDigits(String(pin || '')).trim();
       if (!inputPin) {
         return {
@@ -1431,12 +1222,18 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         };
       }
 
-      if (inputPin !== expectedPin) {
+      // The server (Firestore rules) checks the PIN against the teacher-only secret
+      const joined = await joinClassAsStudent(effectiveClassCode, matched.id, inputPin);
+      if (!joined.ok) {
         return {
           success: false,
-          message: '비밀번호(PIN)가 일치하지 않습니다. 다시 확인해 주세요. (초기 비밀번호: 1234)'
+          message: joined.error === 'PIN_MISMATCH'
+            ? '비밀번호(PIN)가 일치하지 않습니다. 다시 확인해 주세요. (초기 비밀번호: 1234)'
+            : (joined.error || '로그인 중 오류가 발생했습니다.')
         };
       }
+      // Keep the PIN only in memory for this session (used by the "change PIN" screen)
+      matched.pin = inputPin;
 
       // Update state with candidateList to ensure matched is ALWAYS present in state.students
       const baseList = (candidateList && candidateList.length > 0) ? candidateList : (state.students || []);
@@ -1456,8 +1253,9 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
         localStorage.setItem('kidsrich_students_' + effectiveClassCode, JSON.stringify(updatedStudents));
-        sessionStorage.setItem('kidsrich_auth_student_account', JSON.stringify(matched));
-        localStorage.setItem('kidsrich_auth_student_account', JSON.stringify(matched));
+        const { pin: _pin, ...matchedWithoutPin } = matched;
+        sessionStorage.setItem('kidsrich_auth_student_account', JSON.stringify(matchedWithoutPin));
+        localStorage.setItem('kidsrich_auth_student_account', JSON.stringify(matchedWithoutPin));
         localStorage.setItem('kidsrich_auth_student_id', matched.id);
         localStorage.setItem('kidsrich_auth_role', 'student');
       } catch (e) {}
@@ -1476,10 +1274,11 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
   };
 
   const logout = () => {
+    // End the Firebase session too, then fall back to a read-only anonymous session
+    void signOutAll().then(() => signInAnonymously(auth).catch(() => {}));
     setRole('guest');
     setCurrentStudentId('');
     setCurrentTeacher(null);
-    setIsSuperAdminSession(false);
     sessionStorage.removeItem('kidsrich_super_admin_session');
     sessionStorage.removeItem('kidsrich_auth_role');
     sessionStorage.removeItem('kidsrich_auth_student_id');
@@ -1534,7 +1333,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
   // Plan A: Real-time student collection streaming and transactions streaming are removed to prevent quota exhaustion.
   useEffect(() => {
     const classCode = state.classCode;
-    if (!classCode || role === 'super_admin') return;
+    if (!classCode || role === 'super_admin' || !authUser) return;
 
     // 1. Subscribe to class settings & market (1 doc only)
     const unsubClass = subscribeToClass(
@@ -1587,8 +1386,11 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         }
       },
       () => {
-        // Document does not exist in Firestore yet -> seed it
-        syncClassToFirestore(stateRef.current).catch(err => {
+        // Document does not exist in Firestore yet -> only the signed-in teacher may create it, once.
+        // (Retrying a rejected write here used to loop forever on student / guest devices.)
+        if (role !== 'teacher' || classSeedAttemptedRef.current.has(classCode)) return;
+        classSeedAttemptedRef.current.add(classCode);
+        syncClassToFirestore(stateRef.current, { ownerUid: auth.currentUser?.uid }).catch(err => {
           console.warn('Initial Firestore class seed error:', err);
         });
       }
@@ -1597,7 +1399,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     return () => {
       unsubClass();
     };
-  }, [state.classCode, role, currentStudentId]);
+  }, [state.classCode, role, currentStudentId, authUser?.uid]);
 
   // 2. Individual Student Real-Time Listener (Ultra-lightweight: 1 document only)
   // When teacher executes settlement or awards fines/rewards, the student device receives updates instantly (<0.5s)
@@ -1631,7 +1433,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     return () => {
       unsubStudent();
     };
-  }, [role, state.classCode, currentStudentId]);
+  }, [role, state.classCode, currentStudentId, authUser?.uid]);
 
   // 3. Teacher real-time roster listener.
   // Replaces the old 3-minute polling: student trades now show on the teacher dashboard within ~1s,
@@ -1653,7 +1455,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       });
     }, () => setIsCloudConnected(false));
     return () => unsub();
-  }, [role, state.classCode]);
+  }, [role, state.classCode, authUser?.uid]);
 
   const currentStudent = useMemo(() => {
     if (!currentStudentId) return undefined;
@@ -2151,7 +1953,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         );
         setState(prev => ({
           ...prev,
-          students: prev.students.map(s => s.id === studentId ? committed : s),
+          students: prev.students.map(s => s.id === studentId ? keepKnownPin(s, committed) : s),
           transactions: [tx, ...prev.transactions]
         }));
         return true;
@@ -2394,21 +2196,11 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         setCurrentTeacher(updatedTeacher);
         sessionStorage.setItem('kidsrich_auth_teacher', JSON.stringify(updatedTeacher));
         saveTeacherToFirestore(updatedTeacher);
-
-        const savedTeachersStr = localStorage.getItem('kidsrich_teachers');
-        const localTeachers: TeacherAccount[] = savedTeachersStr ? JSON.parse(savedTeachersStr) : [];
-        const idx = localTeachers.findIndex(t => t.teacherId === updatedTeacher.teacherId || t.email === updatedTeacher.email);
-        if (idx >= 0) {
-          localTeachers[idx] = updatedTeacher;
-        } else {
-          localTeachers.push(updatedTeacher);
-        }
-        localStorage.setItem('kidsrich_teachers', JSON.stringify(localTeachers));
       }
 
       if (newState.classCode !== prev.classCode) {
-        // New class code = brand-new class document, so the full settings must be written once
-        syncClassToFirestore(newState);
+        // New class code = brand-new class document (owned by the signed-in teacher)
+        syncClassToFirestore(newState, { ownerUid: currentTeacher?.uid || auth.currentUser?.uid });
       } else {
         persistClassFields(newState, ['className', 'teacherName', 'teacherEmail', 'currencyUnit', 'totalRounds', 'currentRound', 'language', 'isLeaderboardPublic']);
       }
@@ -2722,7 +2514,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
           depositInterestRate: atomicRes.depositRate ?? prev.depositInterestRate,
           newsMessage: atomicRes.newsMessage ?? prev.newsMessage,
           stocks: atomicRes.stocks!,
-          students: atomicRes.students!,
+          students: atomicRes.students!.map(st => keepKnownPin(prev.students.find(x => x.id === st.id), st)),
           scheduledScenarios: atomicRes.scheduledScenarios ?? prev.scheduledScenarios,
           transactions: [...(atomicRes.transactions || []), ...prev.transactions],
           undoAvailableUntil: undoDeadline
@@ -2756,7 +2548,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     setState(prev => ({
       ...prev,
       ...(res.classFields || {}),
-      students: prev.students.map(st => restoredMap.get(st.id) || st),
+      students: prev.students.map(st => (restoredMap.get(st.id) ? keepKnownPin(st, restoredMap.get(st.id)!) : st)),
       undoAvailableUntil: null
     }));
   };
@@ -2792,7 +2584,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       setState(prev => {
         const newState: ClassEconomyState = {
           ...prev,
-          students: prev.students.map(s => updatedMap[s.id] || s),
+          students: prev.students.map(s => (updatedMap[s.id] ? keepKnownPin(s, updatedMap[s.id]) : s)),
           transactions: [...generatedTxs, ...prev.transactions]
         };
         try {
@@ -3635,7 +3427,9 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   // Automatic Background Scheduler (checks every 5s + on tab visibility return)
   useEffect(() => {
-    if (role === 'guest' || role === 'super_admin' || !state.classCode) return;
+    // Only the class teacher's (or admin's) open dashboard can run scheduled rounds: students may not
+    // change class settings under the security rules.
+    if (role !== 'teacher' || !state.classCode) return;
 
     const checkAndRunDue = () => {
       if (schedulerLockRef.current) return;
@@ -3666,7 +3460,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         document.removeEventListener('visibilitychange', onVisibility);
       }
     };
-  }, [role, state.classCode]);
+  }, [role, state.classCode, authUser?.uid]);
 
   /**
    * Exports full class state into a clean, portable JSON format.
@@ -3745,15 +3539,6 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
           const authStr = JSON.stringify(updatedTeacher);
           sessionStorage.setItem('kidsrich_auth_teacher', authStr);
           localStorage.setItem('kidsrich_auth_teacher', authStr);
-          const savedTeachersStr = localStorage.getItem('kidsrich_teachers');
-          const localTeachers: TeacherAccount[] = savedTeachersStr ? JSON.parse(savedTeachersStr) : [];
-          const idx = localTeachers.findIndex(t => t.teacherId === updatedTeacher.teacherId || (t.email && t.email === updatedTeacher.email));
-          if (idx >= 0) {
-            localTeachers[idx] = updatedTeacher;
-          } else {
-            localTeachers.push(updatedTeacher);
-          }
-          localStorage.setItem('kidsrich_teachers', JSON.stringify(localTeachers));
         } catch (e) {}
         try {
           await saveTeacherToFirestore(updatedTeacher);
@@ -3762,7 +3547,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       // 2. Sync to Firestore (Class Doc + Students)
       try {
-        await syncClassToFirestore(restoredState);
+        await syncClassToFirestore(restoredState, { ownerUid: currentTeacher?.uid || auth.currentUser?.uid });
         await saveMultipleStudentsToFirestore(targetClassCode, cleanStudents);
       } catch (err) {
         console.warn('Firestore backup restore sync warning:', err);

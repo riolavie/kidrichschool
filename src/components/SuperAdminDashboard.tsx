@@ -13,8 +13,11 @@ import {
   isClassCodeTakenInFirestore,
   saveMultipleStudentsToFirestore,
   saveTeacherToFirestore,
+  adminCreateTeacherAccount,
+  updateClassFieldsInFirestore,
+  migrateAllLegacyTeachersAsAdmin,
+  getClassStudentPins,
   syncClassToFirestore,
-  updateTeacherPasswordInFirestore
 } from '../lib/firebase';
 
 const generateClassCode = () => `C-${Math.floor(10000 + Math.random() * 90000)}`;
@@ -109,26 +112,7 @@ export const SuperAdminDashboard: React.FC = () => {
         fetchAllClassesFromFirestore()
       ]);
 
-      // Merge any local cached teachers that might not have synced yet
-      let mergedTeachers = [...remoteTeachers];
-      try {
-        const localStr = localStorage.getItem('kidsrich_teachers');
-        if (localStr) {
-          const localList: TeacherAccount[] = JSON.parse(localStr);
-          if (Array.isArray(localList)) {
-            for (const lt of localList) {
-              const exists = mergedTeachers.some(
-                rt =>
-                  (rt.teacherId && lt.teacherId && rt.teacherId === lt.teacherId) ||
-                  (rt.email && lt.email && rt.email.toLowerCase() === lt.email.toLowerCase())
-              );
-              if (!exists && (lt.email || lt.name)) {
-                mergedTeachers.push(lt);
-              }
-            }
-          }
-        }
-      } catch {}
+      const mergedTeachers = [...remoteTeachers];
 
       setTeachers(mergedTeachers);
       setClasses(remoteClasses);
@@ -249,21 +233,27 @@ export const SuperAdminDashboard: React.FC = () => {
       const classAlreadyExists = classes.some(c => (normalizeClassCode(c.classCode) || c.classCode) === cleanCode) ||
         (await isClassCodeTakenInFirestore(cleanCode));
 
-      const teacherObj: TeacherAccount = {
-        teacherId: cleanEmail.replace(/[@.]/g, '_'),
+      // Firebase Auth account (password stored encrypted by Firebase, never in Firestore)
+      const created = await adminCreateTeacherAccount(cleanEmail, newPassword.trim(), {
         name: newName.trim(),
         email: cleanEmail,
-        password: newPassword.trim(),
         schoolName: newSchoolName.trim(),
         grade: newGrade.trim(),
         classNum: newClassNum.trim(),
         classCode: cleanCode,
-        className: newClassName.trim() || '우리반',
-        createdAt: new Date().toISOString()
-      };
+        className: newClassName.trim() || '우리반'
+      });
+      if (!created.ok || !created.profile) {
+        setCreateError(created.error || '계정 발급에 실패했습니다.');
+        return;
+      }
+      // The temporary password is kept in memory only, so it can be shared once below
+      const teacherObj: TeacherAccount = { ...created.profile, password: newPassword.trim() };
 
-      await saveTeacherToFirestore(teacherObj);
-
+      // Existing class: hand ownership to the new teacher account
+      if (classAlreadyExists) {
+        await updateClassFieldsInFirestore(cleanCode, { ownerUid: created.profile.uid } as any);
+      }
       // Only seed initial class + students if this classCode does not already exist in Firestore
       if (!classAlreadyExists) {
         const safePrefix = cleanCode.replace(/[^a-zA-Z0-9]/g, '_');
@@ -295,17 +285,9 @@ export const SuperAdminDashboard: React.FC = () => {
           scheduledScenarios: [],
           transactions: []
         };
-        await syncClassToFirestore(newClassState);
+        await syncClassToFirestore(newClassState, { ownerUid: created.profile.uid });
         await saveMultipleStudentsToFirestore(cleanCode, seedStudents);
       }
-
-      // Update local cache too
-      try {
-        const savedStr = localStorage.getItem('kidsrich_teachers');
-        const list: TeacherAccount[] = savedStr ? JSON.parse(savedStr) : [];
-        list.push(teacherObj);
-        localStorage.setItem('kidsrich_teachers', JSON.stringify(list));
-      } catch {}
 
       setIsCreateModalOpen(false);
       await loadDirectory();
@@ -344,7 +326,6 @@ export const SuperAdminDashboard: React.FC = () => {
         ...editTarget,
         name: editName.trim(),
         email: editEmail.trim(),
-        password: editPassword.trim(),
         schoolName: editSchool.trim(),
         grade: editGrade.trim(),
         classNum: editClassNum.trim(),
@@ -353,18 +334,6 @@ export const SuperAdminDashboard: React.FC = () => {
       };
 
       await saveTeacherToFirestore(updatedTeacher);
-      if (editPassword.trim()) {
-        await updateTeacherPasswordInFirestore(updatedTeacher.teacherId || updatedTeacher.email, editPassword.trim());
-      }
-
-      try {
-        const savedStr = localStorage.getItem('kidsrich_teachers');
-        const list: TeacherAccount[] = savedStr ? JSON.parse(savedStr) : [];
-        const idx = list.findIndex(t => t.teacherId === updatedTeacher.teacherId || t.email === editTarget.email);
-        if (idx >= 0) list[idx] = updatedTeacher;
-        else list.push(updatedTeacher);
-        localStorage.setItem('kidsrich_teachers', JSON.stringify(list));
-      } catch {}
 
       setEditTarget(null);
       await loadDirectory();
@@ -381,14 +350,41 @@ export const SuperAdminDashboard: React.FC = () => {
     setStudentModalList([]);
     setIsLoadingStudents(true);
     try {
-      const list = await fetchClassStudentsForSuperAdmin(classCode);
-      setStudentModalList(list);
+      const [list, pins] = await Promise.all([
+        fetchClassStudentsForSuperAdmin(classCode),
+        getClassStudentPins(classCode)
+      ]);
+      // PINs live in the admin/teacher-only secrets collection
+      setStudentModalList(list.map(st => ({ ...st, pin: pins[st.id] || st.pin || '1234' })));
     } catch {
       showToast('error', '학생 명단을 불러오지 못했습니다.');
     } finally {
       setIsLoadingStudents(false);
     }
   };
+
+  const [isMigrating, setIsMigrating] = useState(false);
+  const handleMigrateLegacyTeachers = async () => {
+    if (isMigrating) return;
+    if (!window.confirm('예전 방식(비밀번호가 데이터베이스에 그대로 저장된) 교사 계정을 모두 안전한 로그인 계정으로 옮깁니다. 선생님들은 기존 아이디와 비밀번호를 그대로 쓰면 됩니다. 진행할까요?')) return;
+    setIsMigrating(true);
+    try {
+      const res = await migrateAllLegacyTeachersAsAdmin();
+      await loadDirectory();
+      const lines = [
+        `이전 완료: ${res.migrated.length}명`,
+        ...res.migrated.map(m => `  ✓ ${m}`),
+        ...(res.failed.length ? [`이전 실패: ${res.failed.length}명`, ...res.failed.map(f => `  ✗ ${f}`)] : [])
+      ];
+      window.alert(lines.join('\n'));
+    } catch (err: any) {
+      showToast('error', '계정 이전 중 오류가 발생했습니다: ' + (err?.message || ''));
+    } finally {
+      setIsMigrating(false);
+    }
+  };
+
+  const legacyTeacherCount = teachers.filter(t => t.password !== undefined && !t.uid).length;
 
   const handleDownloadClassBackup = async (classCode: string) => {
     try {
@@ -427,18 +423,8 @@ export const SuperAdminDashboard: React.FC = () => {
     setIsDeleting(true);
     try {
       if (deleteTarget.kind === 'teacher' && deleteTarget.teacher) {
-        const tid = deleteTarget.teacher.teacherId || deleteTarget.teacher.email;
+        const tid = deleteTarget.teacher.uid || deleteTarget.teacher.teacherId || deleteTarget.teacher.email;
         await deleteTeacherFromFirestore(tid);
-        try {
-          const savedStr = localStorage.getItem('kidsrich_teachers');
-          if (savedStr) {
-            const list: TeacherAccount[] = JSON.parse(savedStr);
-            const filtered = list.filter(
-              t => t.teacherId !== tid && t.email !== deleteTarget.teacher?.email
-            );
-            localStorage.setItem('kidsrich_teachers', JSON.stringify(filtered));
-          }
-        } catch {}
         if (alsoDeleteClass && deleteTarget.classCode) {
           await deleteClassCompletelyFromFirestore(deleteTarget.classCode);
         }
@@ -566,6 +552,25 @@ export const SuperAdminDashboard: React.FC = () => {
           </div>
         </div>
 
+        {/* Security migration banner (shown while legacy plaintext-password accounts remain) */}
+        {legacyTeacherCount > 0 && (
+          <div className="bg-amber-50 border border-amber-300 rounded-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs text-amber-900 leading-relaxed">
+              <strong className="block text-sm mb-0.5">보안 업그레이드 필요: 예전 방식 교사 계정 {legacyTeacherCount}개</strong>
+              비밀번호가 데이터베이스에 그대로 저장된 계정입니다. 아래 버튼으로 안전한 로그인 계정으로 옮겨 주세요.
+              (선생님들의 아이디·비밀번호는 그대로 유지됩니다.)
+            </div>
+            <button
+              type="button"
+              onClick={handleMigrateLegacyTeachers}
+              disabled={isMigrating}
+              className="shrink-0 px-4 py-2 text-xs font-bold bg-[#1a1a1a] text-amber-300 rounded-2xs hover:bg-stone-800 disabled:opacity-50"
+            >
+              {isMigrating ? '이전 중...' : '기존 교사 계정 일괄 이전'}
+            </button>
+          </div>
+        )}
+
         {/* Search & Filter */}
         <div className="bg-white border border-[#1a1a1a]/15 rounded-sm p-4 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="relative flex-1">
@@ -679,7 +684,7 @@ export const SuperAdminDashboard: React.FC = () => {
                                 ? isPwShown
                                   ? teacher.password
                                   : '••••••••'
-                                : '(미설정)'}
+                                : (teacher.uid ? '🔒 암호화 보관' : '(미설정)')}
                             </span>
                             {teacher.password && (
                               <>
@@ -1195,24 +1200,9 @@ export const SuperAdminDashboard: React.FC = () => {
                   className="w-full px-3 py-2 border border-[#1a1a1a]/20 rounded-2xs bg-[#faf8f5]"
                 />
               </div>
-              <div className="sm:col-span-2">
-                <label className="block font-bold mb-1">비밀번호 (변경/초기화)</label>
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={editPassword}
-                    onChange={e => setEditPassword(e.target.value)}
-                    placeholder="새 비밀번호 입력"
-                    className="w-full px-3 py-2 border border-[#1a1a1a]/20 rounded-2xs bg-[#faf8f5] font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setEditPassword(generateTempPassword())}
-                    className="px-3 py-2 border border-[#1a1a1a]/20 rounded-2xs bg-amber-50 hover:bg-amber-100 font-bold shrink-0"
-                  >
-                    임시비번 생성
-                  </button>
-                </div>
+              <div className="sm:col-span-2 p-2.5 bg-amber-50 border border-amber-200 rounded-2xs text-[11px] leading-relaxed">
+                <strong>비밀번호</strong>는 암호화되어 보관되므로 관리자도 보거나 바꿀 수 없습니다.
+                선생님이 로그인 후 [설정]에서 변경하거나, 이메일 계정이면 [비밀번호 찾기]로 재설정 메일을 받을 수 있습니다.
               </div>
               <div>
                 <label className="block font-bold mb-1">학급 코드</label>

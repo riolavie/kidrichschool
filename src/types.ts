@@ -11,6 +11,7 @@ export interface TeacherAccount {
   classCode: string;
   className: string;
   createdAt: string;
+  uid?: string; // Firebase Auth uid (accounts created after the security upgrade)
 }
 
 export interface StudentRoundSnapshot {

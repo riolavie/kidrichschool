@@ -1,3 +1,4 @@
+import { sendSuperAdminPasswordReset } from '../lib/firebase';
 import React, { useState } from 'react';
 import { useClassEconomy } from '../context/ClassEconomyContext';
 
@@ -210,11 +211,10 @@ export const LoginView: React.FC = () => {
         findGrade,
         findClassNum
       );
-      if (res.success && res.teacher) {
-        setVerifiedTeacher(res.teacher);
-        setSuccessMsg('본인 확인이 완료되었습니다! 등록된 비밀번호를 확인하거나 새 비밀번호로 재설정하세요.');
+      if (res.success) {
+        setSuccessMsg(res.message || '재설정 메일을 보냈습니다.');
       } else {
-        setError(res.message || '입력하신 정보와 일치하는 교사 계정을 찾을 수 없습니다.');
+        setError(res.message || '재설정 메일을 보내지 못했습니다.');
       }
     } catch (err: any) {
       setError(formatFriendlyError(err, '비밀번호 확인 중 오류가 발생했습니다. 정보를 다시 확인해 주세요.'));
@@ -384,7 +384,7 @@ export const LoginView: React.FC = () => {
                   </div>
                   <button
                     type="button"
-                    onClick={() => quickLoginStudent(detectedStudent.id, classCode || state.classCode)}
+                    onClick={async () => { const r = await quickLoginStudent(detectedStudent.id, classCode || state.classCode); if (!r.success) setError(r.message || '다시 로그인해 주세요.'); }}
                     className="shrink-0 px-3 py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-bold hover:bg-emerald-700 transition-all shadow-xs flex items-center gap-1"
                   >
                     <span>학생 접속</span>
@@ -514,7 +514,7 @@ export const LoginView: React.FC = () => {
                   <input
                     type="text"
                     required
-                    placeholder="예: 김선생, teacher01, teacher@school.kr, C-10001"
+                    placeholder="가입한 아이디 또는 이메일 (예: teacher01, teacher@school.kr)"
                     value={teacherEmail}
                     onChange={e => setTeacherEmail(e.target.value)}
                     className="w-full bg-transparent border-none p-0 focus:ring-0 font-medium text-sm text-[#191c1e] placeholder-[#717783]"
@@ -645,13 +645,14 @@ export const LoginView: React.FC = () => {
 
                 <div className="border-2 border-[#c1c7d3] rounded-2xl bg-[#f7f9fb] p-2.5 px-3.5 focus-within:border-[#005da7] focus-within:bg-white transition-all relative">
                   <label className="block text-xs font-bold text-[#414751] mb-0.5">
-                    비밀번호 설정 *
+                    비밀번호 설정 * <span className="font-normal text-[#717783]">(6자 이상)</span>
                   </label>
                   <div className="flex items-center">
                     <input
                       type={showPassword ? 'text' : 'password'}
                       required
-                      placeholder="비밀번호 입력"
+                      placeholder="6자 이상 입력"
+                      minLength={6}
                       value={teacherPassword}
                       onChange={e => setTeacherPassword(e.target.value)}
                       className="w-full bg-transparent border-none p-0 focus:ring-0 font-medium text-sm text-[#191c1e] placeholder-[#717783]"
@@ -793,168 +794,50 @@ export const LoginView: React.FC = () => {
               </form>
             )}
 
-            {/* 3. Teacher Find / Reset Password Form */}
+            {/* 3. Teacher Password Reset (Firebase e-mail link) */}
             {teacherSubTab === 'find_password' && (
               <div className="flex flex-col gap-4">
                 <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl">
                   <div className="flex items-center gap-2 text-amber-900 font-bold text-xs mb-1">
                     <span className="material-symbols-outlined text-base text-amber-700">lock_person</span>
-                    <span>교사 비밀번호 찾기 및 재설정</span>
+                    <span>교사 비밀번호 재설정</span>
                   </div>
                   <p className="text-xs text-amber-800 leading-relaxed">
-                    교사 아이디, 소속학교, 학년, 반 정보를 입력하여 본인 확인을 진행합니다.
+                    이메일로 가입하셨다면 재설정 링크를 보내 드립니다. 메일의 링크에서 새 비밀번호를 정하세요.
+                    이메일이 아닌 아이디로 가입한 계정은 통합 관리자에게 문의해 주세요.
                   </p>
                 </div>
 
-                {!verifiedTeacher ? (
-                  /* Step 1: Verification Form */
-                  <form onSubmit={handleVerifyTeacherPassword} className="flex flex-col gap-3">
-                    <div className="border-2 border-[#c1c7d3] rounded-2xl bg-[#f7f9fb] p-2.5 px-3.5 focus-within:border-amber-600 focus-within:bg-white transition-all">
-                      <label className="block text-xs font-bold text-[#414751] mb-0.5">
-                        교사 아이디 또는 이메일 *
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        placeholder="예: teacher01 또는 teacher@school.ed.kr"
-                        value={findTeacherId}
-                        onChange={e => setFindTeacherId(e.target.value)}
-                        className="w-full bg-transparent border-none p-0 focus:ring-0 font-medium text-sm text-[#191c1e] placeholder-[#717783]"
-                      />
-                    </div>
-
-                    <div className="border-2 border-[#c1c7d3] rounded-2xl bg-[#f7f9fb] p-2.5 px-3.5 focus-within:border-amber-600 focus-within:bg-white transition-all">
-                      <label className="block text-xs font-bold text-[#414751] mb-0.5">
-                        소속 학교명 *
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        placeholder="예: 서울초등학교 (또는 서울초)"
-                        value={findSchoolName}
-                        onChange={e => setFindSchoolName(e.target.value)}
-                        className="w-full bg-transparent border-none p-0 focus:ring-0 font-medium text-sm text-[#191c1e] placeholder-[#717783]"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div className="border-2 border-[#c1c7d3] rounded-2xl bg-[#f7f9fb] p-2.5 px-3.5 focus-within:border-amber-600 focus-within:bg-white transition-all">
-                        <label className="block text-xs font-bold text-[#414751] mb-0.5">
-                          담당 학년 *
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="예: 6 (또는 6학년)"
-                          value={findGrade}
-                          onChange={e => setFindGrade(e.target.value)}
-                          className="w-full bg-transparent border-none p-0 focus:ring-0 font-medium text-sm text-[#191c1e] placeholder-[#717783]"
-                        />
-                      </div>
-
-                      <div className="border-2 border-[#c1c7d3] rounded-2xl bg-[#f7f9fb] p-2.5 px-3.5 focus-within:border-amber-600 focus-within:bg-white transition-all">
-                        <label className="block text-xs font-bold text-[#414751] mb-0.5">
-                          담당 반 *
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="예: 1 (또는 1반)"
-                          value={findClassNum}
-                          onChange={e => setFindClassNum(e.target.value)}
-                          className="w-full bg-transparent border-none p-0 focus:ring-0 font-medium text-sm text-[#191c1e] placeholder-[#717783]"
-                        />
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={isLoading}
-                      className="btn-press mt-2 w-full h-[52px] bg-amber-600 text-white font-bold text-base rounded-2xl shadow-md hover:bg-amber-700 flex items-center justify-center gap-2 transition-all disabled:opacity-50"
-                    >
-                      {isLoading ? (
-                        <span className="inline-block w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                      ) : (
-                        <>
-                          <span className="material-symbols-outlined text-lg">verified_user</span>
-                          <span>본인 확인 및 비밀번호 조회</span>
-                        </>
-                      )}
-                    </button>
-                  </form>
-                ) : (
-                  /* Step 2: Verification Success Card & Reset Form */
-                  <div className="flex flex-col gap-4">
-                    {/* Account Info Verified Badge */}
-                    <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl">
-                      <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm mb-1.5">
-                        <span className="material-symbols-outlined text-emerald-600 text-lg">check_circle</span>
-                        <span>교사 본인 확인 완료</span>
-                      </div>
-                      <div className="text-xs text-emerald-950 space-y-1">
-                        <p><span className="font-semibold text-emerald-900">선생님 성함:</span> {verifiedTeacher.name} 선생님</p>
-                        <p><span className="font-semibold text-emerald-900">학급 정보:</span> {verifiedTeacher.className || '우리반'} (코드: {verifiedTeacher.classCode})</p>
-                        <p><span className="font-semibold text-emerald-900">아이디:</span> {verifiedTeacher.email || verifiedTeacher.teacherId}</p>
-                      </div>
-                    </div>
-
-                    {/* Current Password Display */}
-                    <div className="p-3.5 bg-stone-100 border border-stone-200 rounded-2xl">
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-xs font-bold text-stone-700">현재 등록된 비밀번호</span>
-                        <button
-                          type="button"
-                          onClick={() => setShowVerifiedPassword(!showVerifiedPassword)}
-                          className="text-xs text-[#005da7] hover:underline font-semibold flex items-center gap-1"
-                        >
-                          <span className="material-symbols-outlined text-[16px]">
-                            {showVerifiedPassword ? 'visibility_off' : 'visibility'}
-                          </span>
-                          <span>{showVerifiedPassword ? '비밀번호 숨기기' : '비밀번호 확인하기'}</span>
-                        </button>
-                      </div>
-                      <div className="text-sm font-mono font-bold text-stone-800 bg-white p-2.5 rounded-xl border border-stone-200 text-center tracking-wider">
-                        {showVerifiedPassword ? (
-                          verifiedTeacher.password ? verifiedTeacher.password : '(설정된 비밀번호 없음)'
-                        ) : (
-                          '••••••••'
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Set New Password Form */}
-                    <form onSubmit={handleResetPasswordSubmit} className="flex flex-col gap-3">
-                      <div className="border-2 border-[#c1c7d3] rounded-2xl bg-[#f7f9fb] p-3 px-4 focus-within:border-[#005da7] focus-within:bg-white transition-all">
-                        <label className="block text-xs font-bold text-[#414751] mb-1">
-                          새로 사용할 비밀번호 설정
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="새 비밀번호를 입력하세요"
-                          value={newResetPassword}
-                          onChange={e => setNewResetPassword(e.target.value)}
-                          className="w-full bg-transparent border-none p-0 focus:ring-0 font-medium text-sm text-[#191c1e] placeholder-[#717783]"
-                        />
-                      </div>
-
-                      <button
-                        type="submit"
-                        disabled={isResetting}
-                        className="btn-press w-full h-[50px] bg-[#005da7] text-white font-bold text-sm rounded-2xl shadow-md hover:bg-[#004883] flex items-center justify-center gap-2 transition-all disabled:opacity-50"
-                      >
-                        {isResetting ? (
-                          <span className="inline-block w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                        ) : (
-                          <>
-                            <span className="material-symbols-outlined text-lg">lock_reset</span>
-                            <span>새 비밀번호로 변경하고 바로 로그인</span>
-                          </>
-                        )}
-                      </button>
-                    </form>
+                <form onSubmit={handleVerifyTeacherPassword} className="flex flex-col gap-3">
+                  <div className="border-2 border-[#c1c7d3] rounded-2xl bg-[#f7f9fb] p-2.5 px-3.5 focus-within:border-amber-600 focus-within:bg-white transition-all">
+                    <label className="block text-xs font-bold text-[#414751] mb-0.5">
+                      가입한 이메일 주소 *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      placeholder="예: teacher@school.ed.kr"
+                      value={findTeacherId}
+                      onChange={e => setFindTeacherId(e.target.value)}
+                      className="w-full bg-transparent border-none p-0 focus:ring-0 font-medium text-sm text-[#191c1e] placeholder-[#717783]"
+                    />
                   </div>
-                )}
+
+                  <button
+                    type="submit"
+                    disabled={isLoading}
+                    className="btn-press mt-2 w-full h-[52px] bg-amber-600 text-white font-bold text-base rounded-2xl shadow-md hover:bg-amber-700 flex items-center justify-center gap-2 transition-all disabled:opacity-50"
+                  >
+                    {isLoading ? (
+                      <span className="inline-block w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                    ) : (
+                      <>
+                        <span className="material-symbols-outlined text-lg">mail</span>
+                        <span>재설정 메일 보내기</span>
+                      </>
+                    )}
+                  </button>
+                </form>
 
                 <div className="text-center pt-1 border-t border-stone-200">
                   <button
@@ -963,7 +846,6 @@ export const LoginView: React.FC = () => {
                       setTeacherSubTab('login');
                       setError('');
                       setSuccessMsg('');
-                      setVerifiedTeacher(null);
                     }}
                     className="text-xs font-bold text-stone-600 hover:text-[#005da7] flex items-center justify-center gap-1 mx-auto"
                   >
@@ -974,143 +856,35 @@ export const LoginView: React.FC = () => {
               </div>
             )}
 
-            {/* 4. Teacher Find Account / Recovery View */}
+            {/* 4. Account info: accounts now live on the server */}
             {teacherSubTab === 'find_account' && (
               <div className="flex flex-col gap-4">
                 <div className="p-3.5 bg-indigo-50/80 border border-indigo-200 rounded-2xl">
                   <div className="flex items-center gap-2 text-indigo-950 font-bold text-xs mb-1">
                     <span className="text-base">🔍</span>
-                    <span>내 교사 계정 찾기 및 빠른 복구</span>
+                    <span>내 교사 계정 안내</span>
                   </div>
                   <p className="text-xs text-indigo-900 leading-relaxed">
-                    이 기기(브라우저)에 저장된 선생님 계정과 학급 정보를 확인하여 즉시 로그인하거나 비밀번호를 복구할 수 있습니다.
+                    교사 계정은 이제 기기(브라우저)가 아니라 서버에 안전하게 저장됩니다.
+                    학교·집 어느 기기에서든 가입한 <strong>아이디(또는 이메일)와 비밀번호</strong>로 로그인하세요.
+                    한 번 로그인한 기기는 로그아웃하기 전까지 로그인 상태가 유지됩니다.
                   </p>
                 </div>
-
-                {/* Search / Filter Input */}
-                <div className="border-2 border-[#c1c7d3] rounded-2xl bg-[#f7f9fb] p-2.5 px-3.5 focus-within:border-indigo-600 focus-within:bg-white transition-all flex items-center gap-2">
-                  <span className="material-symbols-outlined text-stone-400 text-lg">search</span>
-                  <input
-                    type="text"
-                    placeholder="선생님 성함, 이메일, 학교명, 학급명으로 검색..."
-                    value={accountSearchQuery}
-                    onChange={e => setAccountSearchQuery(e.target.value)}
-                    className="w-full bg-transparent border-none p-0 focus:ring-0 font-medium text-xs text-[#191c1e] placeholder-[#717783]"
-                  />
-                  {accountSearchQuery && (
-                    <button
-                      type="button"
-                      onClick={() => setAccountSearchQuery('')}
-                      className="text-stone-400 hover:text-stone-600 text-xs"
-                    >
-                      취소
-                    </button>
-                  )}
-                </div>
-
-                {/* Accounts List */}
-                <div className="flex flex-col gap-2.5 max-h-[340px] overflow-y-auto pr-1">
-                  {detectedTeachers
-                    .filter(t => {
-                      if (!accountSearchQuery.trim()) return true;
-                      const q = accountSearchQuery.trim().toLowerCase();
-                      return (
-                        (t.name && t.name.toLowerCase().includes(q)) ||
-                        (t.email && t.email.toLowerCase().includes(q)) ||
-                        (t.teacherId && t.teacherId.toLowerCase().includes(q)) ||
-                        (t.schoolName && t.schoolName.toLowerCase().includes(q)) ||
-                        (t.className && t.className.toLowerCase().includes(q)) ||
-                        (t.classCode && t.classCode.toLowerCase().includes(q))
-                      );
-                    })
-                    .map((t, idx) => (
-                      <div
-                        key={idx}
-                        className="bg-white border-2 border-stone-200 hover:border-indigo-300 rounded-2xl p-3.5 shadow-2xs transition-all flex flex-col gap-2"
-                      >
-                        <div className="flex items-start justify-between">
-                          <div>
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-base">👨‍🏫</span>
-                              <span className="font-extrabold text-sm text-stone-900">{t.name} 선생님</span>
-                              <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
-                                {t.className || '우리반'}
-                              </span>
-                            </div>
-                            <div className="text-xs text-stone-600 mt-1 flex flex-col gap-0.5">
-                              <div>아이디 / 이메일: <strong className="text-stone-800 font-mono select-all">{t.email || t.teacherId}</strong></div>
-                              {t.schoolName && (
-                                <div className="text-stone-500">
-                                  소속: {t.schoolName} {t.grade ? `${t.grade}학년` : ''} {t.classNum ? `${t.classNum}반` : ''}
-                                </div>
-                              )}
-                              <div className="text-stone-500">
-                                학급 코드: <strong className="text-[#005da7] font-mono select-all">{t.classCode}</strong>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex gap-2 pt-1 border-t border-stone-100">
-                          <button
-                            type="button"
-                            onClick={() => quickLoginTeacher(t)}
-                            className="flex-1 h-9 bg-[#005da7] text-white font-bold text-xs rounded-xl hover:bg-[#004883] shadow-xs flex items-center justify-center gap-1.5 transition-all"
-                          >
-                            <span className="material-symbols-outlined text-base">login</span>
-                            <span>이 계정으로 바로 로그인</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setFindTeacherId(t.email || t.teacherId);
-                              if (t.schoolName) setFindSchoolName(t.schoolName);
-                              if (t.grade) setFindGrade(t.grade);
-                              if (t.classNum) setFindClassNum(t.classNum);
-                              setTeacherSubTab('find_password');
-                            }}
-                            className="px-3 h-9 bg-stone-100 text-stone-700 hover:bg-stone-200 text-xs font-bold rounded-xl flex items-center gap-1 transition-all"
-                          >
-                            <span className="material-symbols-outlined text-sm">key</span>
-                            <span>비밀번호 재설정</span>
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-
-                  {detectedTeachers.length === 0 && (
-                    <div className="p-6 text-center text-xs text-stone-500 bg-stone-50 rounded-2xl border border-stone-200">
-                      등록된 교사 계정 이력이 없습니다.
-                    </div>
-                  )}
-                </div>
-
                 <div className="flex items-center justify-between pt-2 border-t border-stone-200 text-xs">
                   <button
                     type="button"
-                    onClick={() => {
-                      setTeacherSubTab('login');
-                      setError('');
-                      setSuccessMsg('');
-                    }}
+                    onClick={() => { setTeacherSubTab('login'); setError(''); setSuccessMsg(''); }}
                     className="font-bold text-stone-600 hover:text-[#005da7] flex items-center gap-1"
                   >
                     <span className="material-symbols-outlined text-sm">arrow_back</span>
                     교사 로그인으로 돌아가기
                   </button>
-
                   <button
                     type="button"
-                    onClick={() => {
-                      setTeacherSubTab('signup');
-                      setTeacherClassCode(generateRandomClassCode());
-                      setTeacherClassName('우리반');
-                      setError('');
-                      setSuccessMsg('');
-                    }}
+                    onClick={() => { setTeacherSubTab('find_password'); setError(''); setSuccessMsg(''); }}
                     className="font-bold text-[#005da7] hover:underline"
                   >
-                    새 교사 계정 개설하기
+                    비밀번호를 잊었어요
                   </button>
                 </div>
               </div>
@@ -1360,7 +1134,7 @@ export const LoginView: React.FC = () => {
                   required
                   value={superAdminEmailInput}
                   onChange={e => setSuperAdminEmailInput(e.target.value)}
-                  placeholder="skyhwg0516@gmail.com"
+                  placeholder="관리자 이메일"
                   className="w-full px-3 py-2.5 border border-stone-300 rounded-xl bg-[#f7f9fb] focus:bg-white focus:border-[#1a1a1a] focus:outline-none"
                 />
               </div>
@@ -1376,6 +1150,18 @@ export const LoginView: React.FC = () => {
                 />
               </div>
             </div>
+
+            <p className="text-[11px] text-stone-500 leading-relaxed">
+              처음 로그인하면 입력한 비밀번호로 관리자 계정이 만들어지고 인증 메일이 발송됩니다.
+              메일의 링크를 누른 뒤 다시 로그인하세요.{' '}
+              <button
+                type="button"
+                className="font-bold text-[#005da7] hover:underline"
+                onClick={async () => setSuperAdminError(await sendSuperAdminPasswordReset())}
+              >
+                비밀번호 재설정 메일 받기
+              </button>
+            </p>
 
             <div className="flex justify-end gap-2 pt-2">
               <button

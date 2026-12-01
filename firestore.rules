@@ -1,21 +1,169 @@
 rules_version = '2';
+
+// KidsRich Class Economy — Firestore security rules
+//
+// Who can do what:
+//  - Super admin: the Firebase Auth account SUPER_ADMIN_EMAIL with a VERIFIED e-mail → everything.
+//  - Teacher: a Firebase Auth e-mail/password account; owns classes whose `ownerUid` is their uid.
+//  - Student: an anonymous Firebase session that has JOINED a class as one student. Joining writes
+//    classes/{code}/members/{uid} and is only accepted when the PIN matches the teacher-only secret,
+//    so the PIN is checked by the server, not by the browser.
+//  - Anyone else: nothing.
+//
+// Note: a student can still only change THEIR OWN account (plus credit a friend in a transfer that
+// debits their own account by exactly the same amount). Without a paid server (Cloud Functions) the
+// rules cannot re-check stock prices, so a technically skilled student could still tamper with their
+// own stock trades; they can never touch other students, the class settings or PINs.
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /teachers/{teacherId} {
-      allow read, write: if true;
+
+    function signedIn() {
+      return request.auth != null;
     }
 
-    match /classes/{classCode} {
-      allow read, write: if true;
+    function isAdmin() {
+      return signedIn()
+        && request.auth.token.get('email', '') == 'skyhwg0516@gmail.com'
+        && request.auth.token.get('email_verified', false) == true;
+    }
 
-      match /students/{studentId} {
-        allow read, write: if true;
+    // A real (non-anonymous) account, i.e. a teacher or the admin
+    function isAccount() {
+      return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function classPath(c) {
+      return /databases/$(database)/documents/classes/$(c);
+    }
+
+    function isOwner(c) {
+      return isAccount()
+        && exists(classPath(c))
+        && get(classPath(c)).data.get('ownerUid', '') == request.auth.uid;
+    }
+
+    function staff(c) {
+      return isAdmin() || isOwner(c);
+    }
+
+    function memberPath(c) {
+      return /databases/$(database)/documents/classes/$(c)/members/$(request.auth.uid);
+    }
+
+    function isMember(c) {
+      return signedIn() && exists(memberPath(c));
+    }
+
+    function myStudentId(c) {
+      return get(memberPath(c)).data.studentId;
+    }
+
+    // ---------------------------------------------------------------- teachers
+    match /teachers/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create, update: if isAdmin()
+        || (isAccount() && request.auth.uid == uid && !('password' in request.resource.data));
+      allow delete: if isAdmin() || (signedIn() && request.auth.uid == uid);
+    }
+
+    // ---------------------------------------------------------------- classes
+    match /classes/{c} {
+      // Students need the market / settings; the class code acts as the invitation
+      allow get: if signedIn();
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        || (isAccount() && request.resource.data.get('ownerUid', '') == request.auth.uid);
+      allow update: if isAdmin()
+        || (isOwner(c) && request.resource.data.get('ownerUid', '') == request.auth.uid);
+      allow delete: if staff(c);
+
+      // ------------------------------------------------------------ students
+      match /students/{sid} {
+        // Roster for the student picker & leaderboard (contains no PINs)
+        allow read: if signedIn();
+        allow create, delete: if staff(c);
+        allow update: if staff(c) || selfUpdate() || transferCredit() || pinResetRequest();
+
+        function changed() {
+          return request.resource.data.diff(resource.data).affectedKeys();
+        }
+
+        function netWorth(d) {
+          return d.get('cash', 0) + d.get('savings', 0) - d.get('debt', 0);
+        }
+
+        // A student updating their own account
+        function selfUpdate() {
+          return isMember(c)
+            && myStudentId(c) == sid
+            && !changed().hasAny(['id', 'number', 'name', 'username', 'pin',
+                                  'lastSettlementId', 'lastSettlementInterest', 'roundHistory'])
+            && request.resource.data.get('cash', 0) >= 0
+            && request.resource.data.get('savings', 0) >= 0
+            && request.resource.data.get('debt', 0) >= 0
+            // Without a stock trade, money can only move around or leave (never appear)
+            && (changed().hasAny(['stockShares'])
+                || netWorth(request.resource.data) <= netWorth(resource.data) + 1);
+        }
+
+        // Receiving a transfer from a classmate: the sender's cash must drop by the same amount
+        // in the same transaction
+        function transferCredit() {
+          let senderPath = /databases/$(database)/documents/classes/$(c)/students/$(myStudentId(c));
+          let credit = request.resource.data.cash - resource.data.get('cash', 0);
+          return isMember(c)
+            && myStudentId(c) != sid
+            && changed().hasOnly(['cash', 'recentActivity', 'balanceVersion', 'updatedAtMs'])
+            && credit > 0
+            && getAfter(senderPath).data.cash == get(senderPath).data.cash - credit;
+        }
+
+        // "I forgot my PIN" button on the login screen (no login possible yet)
+        function pinResetRequest() {
+          return signedIn()
+            && changed().hasOnly(['pinResetRequested', 'recentActivity', 'updatedAtMs'])
+            && request.resource.data.pinResetRequested == true;
+        }
       }
 
+      // ------------------------------------------------------------ PINs (teacher only)
+      match /secrets/{sid} {
+        allow read, write: if staff(c);
+        // A logged-in student may change their own PIN
+        allow create, update: if isMember(c) && myStudentId(c) == sid
+          && request.resource.data.keys().hasOnly(['pin'])
+          && request.resource.data.pin is string
+          && request.resource.data.pin.size() >= 4 && request.resource.data.pin.size() <= 6;
+      }
+
+      // ------------------------------------------------------------ student sessions
+      match /members/{uid} {
+        allow read: if staff(c) || (signedIn() && request.auth.uid == uid);
+        allow delete: if staff(c) || (signedIn() && request.auth.uid == uid);
+        // Joining as a student = proving the PIN
+        allow create, update: if signedIn()
+          && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['studentId', 'pin', 'joinedAt'])
+          && request.resource.data.studentId is string
+          && pinMatches(request.resource.data.studentId, request.resource.data.pin);
+
+        function pinMatches(sid, pin) {
+          let secret = /databases/$(database)/documents/classes/$(c)/secrets/$(sid);
+          let student = /databases/$(database)/documents/classes/$(c)/students/$(sid);
+          return exists(student) && (
+            exists(secret)
+              ? get(secret).data.pin == pin
+              // Not migrated yet: legacy PIN on the student doc, or the default 1234
+              : get(student).data.get('pin', '1234') == pin
+          );
+        }
+      }
+
+      // ------------------------------------------------------------ legacy ledger
       match /transactions/{txId} {
-        allow read, write: if true;
+        allow read, write: if staff(c);
       }
     }
   }
 }
-

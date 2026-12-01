@@ -23,6 +23,20 @@ import {
   SetOptions,
   Unsubscribe
 } from 'firebase/firestore';
+import {
+  getAuth,
+  connectAuthEmulator,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signInAnonymously,
+  signOut,
+  sendPasswordResetEmail,
+  sendEmailVerification,
+  updatePassword,
+  reload,
+  User
+} from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   ClassEconomyState,
@@ -144,6 +158,466 @@ if (emulatorHost) {
   }
 }
 
+// ============================================================================
+// AUTHENTICATION (Firebase Auth: accounts live on the server, not in this browser)
+// ============================================================================
+export const auth = getAuth(app);
+const authEmulatorHost = import.meta.env.VITE_FIREBASE_AUTH_EMULATOR_HOST as string | undefined;
+if (authEmulatorHost) {
+  try {
+    connectAuthEmulator(auth, `http://${authEmulatorHost}`, { disableWarnings: true });
+  } catch (e) {
+    console.warn('Auth emulator connect error:', e);
+  }
+}
+
+/** The only super-admin account. It must sign in with Firebase Auth AND have a verified email. */
+export const SUPER_ADMIN_EMAIL = 'skyhwg0516@gmail.com';
+const TEACHER_ID_DOMAIN = 'teacher.kidsrich.app';
+
+export function isSuperAdminUser(u: User | null | undefined): boolean {
+  return !!u && !u.isAnonymous && (u.email || '').toLowerCase() === SUPER_ADMIN_EMAIL && !!u.emailVerified;
+}
+
+/** Login IDs that are not e-mail addresses are mapped to a stable internal e-mail for Firebase Auth. */
+export function teacherAuthEmail(loginId: string): string {
+  const clean = String(loginId || '').trim().toLowerCase();
+  if (clean.includes('@')) return clean;
+  if (/^[a-z0-9._-]+$/.test(clean)) return `${clean}@${TEACHER_ID_DOMAIN}`;
+  const hex = Array.from(new TextEncoder().encode(clean)).map(b => b.toString(16).padStart(2, '0')).join('');
+  return `u${hex.slice(0, 60)}@${TEACHER_ID_DOMAIN}`;
+}
+
+export function isRealEmailLogin(loginId: string): boolean {
+  const clean = String(loginId || '').trim().toLowerCase();
+  return clean.includes('@') && !clean.endsWith('@' + TEACHER_ID_DOMAIN);
+}
+
+/** Firebase requires 6+ characters; older accounts may have shorter passwords, so pad deterministically. */
+export function teacherAuthPassword(pw: string): string {
+  const p = String(pw || '');
+  return p.length >= 6 ? p : `kidsrich::${p}`;
+}
+
+export function authErrorMessage(err: any): string {
+  const code = String(err?.code || '');
+  if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+    return 'Firebase 콘솔에서 로그인 방식(이메일/비밀번호, 익명)이 아직 켜져 있지 않습니다. 관리자에게 문의해 주세요.';
+  }
+  if (code === 'auth/too-many-requests') return '로그인 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요.';
+  if (code === 'auth/network-request-failed') return '인터넷 연결을 확인해 주세요.';
+  if (code === 'auth/email-already-in-use') return '이미 사용 중인 아이디(이메일)입니다. 로그인해 주세요.';
+  if (code === 'auth/weak-password') return '비밀번호는 6자 이상으로 정해 주세요.';
+  if (code === 'auth/invalid-email') return '아이디 또는 이메일 형식이 올바르지 않습니다.';
+  if (code === 'auth/requires-recent-login') return '보안을 위해 로그아웃 후 다시 로그인한 뒤 비밀번호를 변경해 주세요.';
+  return '아이디 또는 비밀번호가 일치하지 않습니다.';
+}
+
+function isBadCredential(err: any): boolean {
+  const code = String(err?.code || '');
+  return code === 'auth/invalid-credential' || code === 'auth/user-not-found' ||
+    code === 'auth/wrong-password' || code === 'auth/invalid-login-credentials';
+}
+
+/** Wait until Firebase has restored the persisted session (if any). */
+export function waitForAuthReady(): Promise<User | null> {
+  return new Promise(resolve => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      unsub();
+      resolve(u);
+    });
+  });
+}
+
+export async function signOutAll(): Promise<void> {
+  try {
+    await signOut(auth);
+  } catch (e) {
+    console.warn('signOut error:', e);
+  }
+}
+
+/** Students use an anonymous session per browser; joining a class (PIN check) happens in Firestore rules. */
+export async function ensureStudentAuth(): Promise<User> {
+  const cur = auth.currentUser;
+  if (cur && cur.isAnonymous) return cur;
+  if (cur) await signOut(auth);
+  const cred = await signInAnonymously(auth);
+  return cred.user;
+}
+
+export interface TeacherProfile extends TeacherAccount {
+  uid: string;
+}
+
+function profileFromAny(uid: string, data: any, loginIdFallback: string): TeacherProfile {
+  return {
+    uid,
+    teacherId: String(data?.teacherId || loginIdFallback),
+    name: String(data?.name || '선생님'),
+    email: String(data?.email || loginIdFallback),
+    schoolName: data?.schoolName || '',
+    grade: data?.grade || '',
+    classNum: data?.classNum || '',
+    classCode: String(data?.classCode || ''),
+    className: String(data?.className || '우리반'),
+    createdAt: String(data?.createdAt || new Date().toISOString())
+  };
+}
+
+export async function getTeacherProfile(uid: string): Promise<TeacherProfile | null> {
+  if (!uid) return null;
+  try {
+    const snap = await getDoc(doc(db, 'teachers', uid));
+    return snap.exists() ? profileFromAny(uid, snap.data(), '') : null;
+  } catch (err) {
+    console.warn('getTeacherProfile error:', err);
+    return null;
+  }
+}
+
+export async function saveTeacherProfile(profile: TeacherProfile): Promise<void> {
+  const { password: _pw, ...rest } = profile as any;
+  await setDoc(doc(db, 'teachers', profile.uid), cleanFirestoreData(rest), { merge: true });
+}
+
+/** Sets ownerUid on a legacy class doc that has none yet (works only while rules are open, or for the admin). */
+async function claimLegacyClass(classCode: string, uid: string): Promise<void> {
+  if (!classCode) return;
+  try {
+    const ref = doc(db, 'classes', classCode);
+    const snap = await getDoc(ref);
+    if (snap.exists() && !snap.data()?.ownerUid) {
+      await setDoc(ref, { ownerUid: uid }, { merge: true });
+    }
+  } catch (err) {
+    console.warn('claimLegacyClass error:', err);
+  }
+}
+
+/** Removes the plaintext password from a legacy teacher doc (and the doc itself once migrated). */
+async function retireLegacyTeacherDoc(legacyDocId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'teachers', legacyDocId));
+  } catch (err) {
+    console.warn('retireLegacyTeacherDoc error:', err);
+  }
+}
+
+/** Legacy lookup (plaintext-password era). Returns the doc id too so it can be retired after migration. */
+async function findLegacyTeacher(loginId: string): Promise<{ id: string; data: any } | null> {
+  const clean = String(loginId || '').trim();
+  if (!clean) return null;
+  try {
+    const candidates = [clean.replace(/[@.]/g, '_'), clean, clean.toLowerCase().replace(/[@.]/g, '_')];
+    for (const id of candidates) {
+      const snap = await getDoc(doc(db, 'teachers', id));
+      if (snap.exists() && snap.data()?.password !== undefined) return { id, data: snap.data() };
+    }
+  } catch (err) {
+    // permission-denied once the secure rules are published: legacy accounts must be migrated by the admin
+  }
+  return null;
+}
+
+export async function signInTeacherAccount(
+  loginId: string,
+  password: string
+): Promise<{ ok: boolean; profile?: TeacherProfile; error?: string }> {
+  const id = String(loginId || '').trim();
+  if (!id || !password) return { ok: false, error: '아이디와 비밀번호를 모두 입력해 주세요.' };
+  const email = teacherAuthEmail(id);
+  const authPw = teacherAuthPassword(password);
+  try {
+    if (auth.currentUser) await signOut(auth);
+    const cred = await signInWithEmailAndPassword(auth, email, authPw);
+    let profile = await getTeacherProfile(cred.user.uid);
+    if (!profile) {
+      // Account exists but profile missing (e.g. created in the console): rebuild from legacy data if any
+      const legacy = await findLegacyTeacher(id);
+      profile = profileFromAny(cred.user.uid, legacy?.data || { teacherId: id, email: id }, id);
+      await saveTeacherProfile(profile);
+      if (legacy) {
+        await claimLegacyClass(profile.classCode, cred.user.uid);
+        await retireLegacyTeacherDoc(legacy.id);
+      }
+    }
+    return { ok: true, profile };
+  } catch (err: any) {
+    if (!isBadCredential(err)) return { ok: false, error: authErrorMessage(err) };
+  }
+
+  // First login after the security upgrade: migrate a legacy (plaintext) account if the password matches
+  const legacy = await findLegacyTeacher(id);
+  if (!legacy) return { ok: false, error: '아이디 또는 비밀번호가 일치하지 않습니다.' };
+  const legacyPw = String(legacy.data?.password ?? '');
+  if (!legacyPw || legacyPw !== password) {
+    return { ok: false, error: '아이디 또는 비밀번호가 일치하지 않습니다.' };
+  }
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, email, authPw);
+    const profile = profileFromAny(cred.user.uid, legacy.data, id);
+    await saveTeacherProfile(profile);
+    await claimLegacyClass(profile.classCode, cred.user.uid);
+    await retireLegacyTeacherDoc(legacy.id);
+    return { ok: true, profile };
+  } catch (err: any) {
+    return { ok: false, error: authErrorMessage(err) };
+  }
+}
+
+export async function createTeacherAccount(
+  loginId: string,
+  password: string,
+  fields: Omit<TeacherAccount, 'teacherId' | 'email' | 'createdAt' | 'password'> & { email?: string }
+): Promise<{ ok: boolean; profile?: TeacherProfile; error?: string }> {
+  const id = String(loginId || '').trim();
+  if (!id) return { ok: false, error: '아이디 또는 이메일을 입력해 주세요.' };
+  if (String(password || '').length < 6) return { ok: false, error: '비밀번호는 6자 이상으로 정해 주세요.' };
+  if ((await findLegacyTeacher(id))) {
+    return { ok: false, error: '이미 등록된 아이디입니다. [교사 로그인]에서 기존 비밀번호로 로그인해 주세요.' };
+  }
+  try {
+    if (auth.currentUser) await signOut(auth);
+    const cred = await createUserWithEmailAndPassword(auth, teacherAuthEmail(id), password);
+    const profile: TeacherProfile = {
+      ...fields,
+      uid: cred.user.uid,
+      teacherId: id,
+      email: fields.email || id,
+      createdAt: new Date().toISOString()
+    } as TeacherProfile;
+    await saveTeacherProfile(profile);
+    return { ok: true, profile };
+  } catch (err: any) {
+    return { ok: false, error: authErrorMessage(err) };
+  }
+}
+
+export async function changeOwnPassword(newPassword: string): Promise<{ ok: boolean; error?: string }> {
+  const u = auth.currentUser;
+  if (!u || u.isAnonymous) return { ok: false, error: '로그인 상태가 아닙니다.' };
+  if (String(newPassword || '').length < 6) return { ok: false, error: '비밀번호는 6자 이상으로 정해 주세요.' };
+  try {
+    await updatePassword(u, newPassword);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: authErrorMessage(err) };
+  }
+}
+
+export async function sendTeacherPasswordReset(loginId: string): Promise<{ ok: boolean; message: string }> {
+  const id = String(loginId || '').trim();
+  if (!isRealEmailLogin(id)) {
+    return {
+      ok: false,
+      message: '이메일이 아닌 아이디로 가입한 계정은 비밀번호 재설정 메일을 받을 수 없습니다. 통합 관리자에게 문의해 주세요.'
+    };
+  }
+  try {
+    await sendPasswordResetEmail(auth, id.toLowerCase());
+  } catch (err: any) {
+    if (String(err?.code || '') === 'auth/invalid-email') return { ok: false, message: authErrorMessage(err) };
+    // Do not reveal whether the account exists
+  }
+  return { ok: true, message: `${id} 주소로 비밀번호 재설정 메일을 보냈습니다. (가입된 계정인 경우) 메일의 링크에서 새 비밀번호를 정해 주세요.` };
+}
+
+/**
+ * Super-admin sign in. First time: creates the Firebase account and sends a verification e-mail.
+ * Admin rights (in the app and in the Firestore rules) only apply once the e-mail is verified.
+ */
+export async function signInSuperAdmin(
+  email: string,
+  password: string
+): Promise<{ ok: boolean; error?: string; info?: string }> {
+  const clean = String(email || '').trim().toLowerCase();
+  if (clean !== SUPER_ADMIN_EMAIL) return { ok: false, error: '통합 관리자 계정이 아닙니다.' };
+  if (!password) return { ok: false, error: '비밀번호를 입력해 주세요.' };
+  try {
+    if (auth.currentUser) await signOut(auth);
+    let user: User;
+    try {
+      user = (await signInWithEmailAndPassword(auth, clean, password)).user;
+    } catch (err: any) {
+      if (!isBadCredential(err)) return { ok: false, error: authErrorMessage(err) };
+      try {
+        user = (await createUserWithEmailAndPassword(auth, clean, password)).user;
+      } catch (createErr: any) {
+        if (String(createErr?.code) === 'auth/email-already-in-use') {
+          return { ok: false, error: '비밀번호가 일치하지 않습니다. 잊으셨다면 [재설정 메일 받기]를 눌러 주세요.' };
+        }
+        return { ok: false, error: authErrorMessage(createErr) };
+      }
+    }
+    await reload(user);
+    if (!user.emailVerified) {
+      try { await sendEmailVerification(user); } catch (e) { /* already sent recently */ }
+      await signOut(auth);
+      return {
+        ok: false,
+        info: `${clean} 로 인증 메일을 보냈습니다. 메일의 링크를 누른 뒤 다시 로그인해 주세요. (최초 1회)`
+      };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: authErrorMessage(err) };
+  }
+}
+
+export async function sendSuperAdminPasswordReset(): Promise<string> {
+  try {
+    await sendPasswordResetEmail(auth, SUPER_ADMIN_EMAIL);
+  } catch (e) { /* ignore */ }
+  return `${SUPER_ADMIN_EMAIL} 로 비밀번호 재설정 메일을 보냈습니다.`;
+}
+
+/**
+ * Super-admin: migrate every legacy teacher (plaintext password in Firestore) to a Firebase Auth account
+ * with the SAME login ID and password, give their class an owner, migrate the class PINs, and delete the
+ * plaintext password. Uses a secondary Auth instance so the admin stays signed in.
+ */
+export async function migrateAllLegacyTeachersAsAdmin(): Promise<{ migrated: string[]; failed: string[] }> {
+  const migrated: string[] = [];
+  const failed: string[] = [];
+  if (!isSuperAdminUser(auth.currentUser)) return { migrated, failed: ['통합 관리자로 로그인해야 합니다.'] };
+
+  const secondaryApp = getApps().find(a => a.name === 'kidsrich-migrator') || initializeApp(fbConfig, 'kidsrich-migrator');
+  const secondaryAuth = getAuth(secondaryApp);
+  if (authEmulatorHost) {
+    try { connectAuthEmulator(secondaryAuth, `http://${authEmulatorHost}`, { disableWarnings: true }); } catch (e) { /* already */ }
+  }
+
+  const snap = await getDocs(collection(db, 'teachers'));
+  const legacyDocs: Array<{ id: string; data: any }> = [];
+  snap.forEach(d => {
+    const data = d.data();
+    if (data && data.password !== undefined) legacyDocs.push({ id: d.id, data });
+  });
+
+  for (const legacy of legacyDocs) {
+    const loginId = String(legacy.data.email || legacy.data.teacherId || legacy.id).trim();
+    const label = `${legacy.data.name || '선생님'} (${loginId})`;
+    const pw = String(legacy.data.password ?? '');
+    if (!pw) {
+      failed.push(`${label}: 비밀번호가 비어 있는 계정이라 이전할 수 없습니다. 선생님께 새로 가입하도록 안내해 주세요.`);
+      continue;
+    }
+    try {
+      const email = teacherAuthEmail(loginId);
+      const authPw = teacherAuthPassword(pw);
+      let uid: string;
+      try {
+        uid = (await createUserWithEmailAndPassword(secondaryAuth, email, authPw)).user.uid;
+      } catch (err: any) {
+        if (String(err?.code) !== 'auth/email-already-in-use') throw err;
+        uid = (await signInWithEmailAndPassword(secondaryAuth, email, authPw)).user.uid;
+      }
+      await signOut(secondaryAuth);
+      const profile = profileFromAny(uid, legacy.data, loginId);
+      await saveTeacherProfile(profile);
+      if (profile.classCode) {
+        const classRef = doc(db, 'classes', profile.classCode);
+        const classSnap = await getDoc(classRef);
+        if (classSnap.exists() && !classSnap.data()?.ownerUid) {
+          await setDoc(classRef, { ownerUid: uid }, { merge: true });
+        }
+        if (classSnap.exists()) await migrateClassPinsToSecrets(profile.classCode);
+      }
+      await deleteDoc(doc(db, 'teachers', legacy.id));
+      migrated.push(label);
+    } catch (err: any) {
+      try { await signOut(secondaryAuth); } catch (e) { /* ignore */ }
+      failed.push(`${label}: ${authErrorMessage(err)}`);
+    }
+  }
+  return { migrated, failed };
+}
+
+/** Super-admin: issue a new teacher account (Firebase Auth) without signing the admin out. */
+export async function adminCreateTeacherAccount(
+  loginId: string,
+  password: string,
+  fields: Omit<TeacherAccount, 'teacherId' | 'createdAt' | 'password' | 'uid'>
+): Promise<{ ok: boolean; profile?: TeacherProfile; error?: string }> {
+  if (!isSuperAdminUser(auth.currentUser)) return { ok: false, error: '통합 관리자로 로그인해야 합니다.' };
+  if (String(password || '').length < 6) return { ok: false, error: '비밀번호는 6자 이상이어야 합니다.' };
+  const secondaryApp = getApps().find(a => a.name === 'kidsrich-migrator') || initializeApp(fbConfig, 'kidsrich-migrator');
+  const secondaryAuth = getAuth(secondaryApp);
+  if (authEmulatorHost) {
+    try { connectAuthEmulator(secondaryAuth, `http://${authEmulatorHost}`, { disableWarnings: true }); } catch (e) { /* already */ }
+  }
+  try {
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, teacherAuthEmail(loginId), password);
+    await signOut(secondaryAuth);
+    const profile: TeacherProfile = {
+      ...fields,
+      uid: cred.user.uid,
+      teacherId: loginId.trim(),
+      createdAt: new Date().toISOString()
+    } as TeacherProfile;
+    await saveTeacherProfile(profile);
+    return { ok: true, profile };
+  } catch (err: any) {
+    try { await signOut(secondaryAuth); } catch (e) { /* ignore */ }
+    return { ok: false, error: authErrorMessage(err) };
+  }
+}
+
+// ============================================================================
+// STUDENT CLASS MEMBERSHIP (PIN verified by Firestore security rules)
+// ============================================================================
+
+/**
+ * Joins the class as `studentId` by writing `classes/{code}/members/{uid}` with the typed PIN.
+ * The security rules accept the write only if the PIN matches the teacher-only secret, so a wrong PIN
+ * is rejected by the server even if someone edits this code in the browser.
+ */
+export async function joinClassAsStudent(
+  classCode: string,
+  studentId: string,
+  pin: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const user = await ensureStudentAuth();
+    // Before the secure rules are published, secrets are still readable: verify here as well.
+    try {
+      const sec = await getDoc(secretRef(classCode, studentId));
+      if (sec.exists()) {
+        if (String(sec.data()?.pin ?? '') !== pin) return { ok: false, error: 'PIN_MISMATCH' };
+      } else {
+        const st = await getDoc(doc(db, 'classes', classCode, 'students', studentId));
+        const legacyPin = st.exists() && st.data()?.pin !== undefined ? String(st.data()!.pin) : '1234';
+        if (legacyPin !== pin) return { ok: false, error: 'PIN_MISMATCH' };
+      }
+    } catch (e) {
+      // permission-denied after the rules are published: the rules below do the check
+    }
+    await setDoc(doc(db, 'classes', classCode, 'members', user.uid), {
+      studentId,
+      pin,
+      joinedAt: Date.now()
+    });
+    return { ok: true };
+  } catch (err: any) {
+    if (String(err?.code || '') === 'permission-denied') return { ok: false, error: 'PIN_MISMATCH' };
+    console.warn('joinClassAsStudent error:', err);
+    return { ok: false, error: authErrorMessage(err) };
+  }
+}
+
+/** Which student this browser's anonymous session is joined as (null if not joined). */
+export async function getMyStudentMembership(classCode: string): Promise<string | null> {
+  const u = auth.currentUser;
+  if (!u || !classCode) return null;
+  try {
+    const snap = await getDoc(doc(db, 'classes', classCode, 'members', u.uid));
+    return snap.exists() ? String(snap.data()?.studentId || '') || null : null;
+  } catch {
+    return null;
+  }
+}
+
 // Firestore Quota and error backoff guard
 let quotaExceededUntil = 0;
 
@@ -213,29 +687,84 @@ export function getReplaceTopLevelMergeOptions(cleaned: Record<string, any>): Se
   return { mergeFields: keys.map((k) => new FieldPath(k)) };
 }
 
+/** Deterministic JSON (sorted keys) so we can tell whether a value really changed. */
+function stableStringify(v: any): string {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v ?? null);
+  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
+  return '{' + Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
+}
+
+function isEmptyDefault(v: any): boolean {
+  if (v === 0 || v === '' || v === null || v === undefined) return true;
+  if (Array.isArray(v)) return v.length === 0;
+  if (typeof v === 'object') return Object.keys(v).length === 0;
+  return false;
+}
+
+/** Fields a balance transaction may change. Identity / PIN / settlement markers are never rewritten. */
+const TX_BALANCE_KEYS: (keyof Student)[] = [
+  'cash', 'savings', 'debt', 'stockShares', 'couponsOwned', 'recentActivity', 'balanceVersion', 'updatedAtMs', 'roundHistory'
+];
+
 /**
- * Builds a complete Student document payload for pure SetMutation (`tx.set(ref, fullDoc)` with NO merge/mergeFields).
- * Preserves any auxiliary fields already on the Firestore document (such as `isOnline`, `lastSeen`, `lastActive`)
- * while unconditionally replacing `stockShares` with the sanitized map so sold-out stock keys can NEVER survive.
+ * Builds the full document for `tx.set(ref, doc)`: starts from the LIVE raw document and overwrites only the
+ * balance fields whose values actually changed. Unchanged fields keep their exact stored value, which keeps
+ * the Firestore security rules' "affected keys" checks precise (e.g. a transfer only touches the receiver's cash).
  */
 function buildFullStudentDocForTx(rawExisting: Record<string, any> | undefined, updated: Student): Record<string, any> {
-  const base = rawExisting && typeof rawExisting === 'object' ? { ...rawExisting } : {};
-  const merged = {
-    ...base,
-    ...updated,
-    stockShares: sanitizeStockSharesMap(updated.stockShares)
-  };
-  return cleanFirestoreData(merged);
+  if (!rawExisting || typeof rawExisting !== 'object') {
+    const { pin: _p, showPin: _s, ...rest } = updated as any;
+    return cleanFirestoreData({ ...rest, stockShares: sanitizeStockSharesMap(updated.stockShares) });
+  }
+  const base: Record<string, any> = { ...rawExisting };
+  for (const key of TX_BALANCE_KEYS) {
+    let next: any = (updated as any)[key];
+    if (next === undefined) continue;
+    if (key === 'stockShares') next = sanitizeStockSharesMap(next);
+    next = cleanFirestoreData(next);
+    const prev = rawExisting[key as string];
+    if (prev === undefined && isEmptyDefault(next)) continue;
+    if (key === 'stockShares' && stableStringify(sanitizeStockSharesMap(prev)) === stableStringify(next)) {
+      // Equal after sanitizing: still rewrite only if the stored map had dust/zero keys to clean up
+      if (stableStringify(prev) === stableStringify(next)) continue;
+    } else if (stableStringify(prev) === stableStringify(next)) {
+      continue;
+    }
+    base[key as string] = next;
+  }
+  return base;
+}
+
+/** Separates the PIN (stored only in the teacher-only `secrets` sub-collection) from the public student doc. */
+function splitStudentPin(student: Partial<Student> & Record<string, any>): { docData: Record<string, any>; pin?: string } {
+  const { pin, showPin: _showPin, ...rest } = student as any;
+  const cleanPin = pin !== undefined && pin !== null && String(pin).trim() !== '' ? String(pin).trim() : undefined;
+  return { docData: rest, pin: cleanPin };
+}
+
+function secretRef(classCode: string, studentId: string) {
+  return doc(db, 'classes', classCode, 'secrets', studentId);
 }
 
 /**
  * Save complete class settings and market metadata to Firestore (does NOT overwrite student presence)
  */
-export async function syncClassToFirestore(state: ClassEconomyState) {
+export async function syncClassToFirestore(state: ClassEconomyState, opts?: { ownerUid?: string }) {
   if (!state.classCode) return;
   try {
     const classDocRef = doc(db, 'classes', state.classCode);
+    // ownerUid is only written when the class has no owner yet (never steals an existing class)
+    let ownerToSet: string | undefined;
+    if (opts?.ownerUid) {
+      try {
+        const existing = await getDoc(classDocRef);
+        if (!existing.exists() || !existing.data()?.ownerUid) ownerToSet = opts.ownerUid;
+      } catch {
+        ownerToSet = opts.ownerUid;
+      }
+    }
     const payload = cleanFirestoreData({
+      ...(ownerToSet ? { ownerUid: ownerToSet } : {}),
       classCode: state.classCode,
       className: state.className || '우리반',
       teacherName: state.teacherName || '',
@@ -275,17 +804,19 @@ export async function isClassCodeTakenInFirestore(classCode: string): Promise<bo
 }
 
 /**
- * Save single student profile/assets to Firestore (pure SetMutation — guarantees removed stockShares keys are deleted)
+ * Save a single (usually brand-new) student. The PIN goes to the teacher-only secrets doc.
  */
 export async function syncStudentToFirestore(classCode: string, student: Student) {
   if (!classCode || !student || !student.id) return;
   try {
-    const studentRef = doc(db, 'classes', classCode, 'students', student.id);
-    const cleaned = cleanFirestoreData({
-      ...student,
+    const { docData, pin } = splitStudentPin(student);
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'classes', classCode, 'students', student.id), cleanFirestoreData({
+      ...docData,
       stockShares: sanitizeStockSharesMap(student.stockShares)
-    });
-    await setDoc(studentRef, cleaned);
+    }));
+    if (pin) batch.set(secretRef(classCode, student.id), { pin }, { merge: true });
+    await batch.commit();
   } catch (err) {
     console.warn('Firestore syncStudent error:', err);
   }
@@ -297,21 +828,25 @@ export async function syncStudentToFirestore(classCode: string, student: Student
 export async function syncStudentProfileFromTeacher(classCode: string, student: Student) {
   if (!classCode || !student || !student.id) return;
   try {
-    const studentRef = doc(db, 'classes', classCode, 'students', student.id);
     const { isOnline, lastSeen, lastActive, ...profileData } = student;
+    const { docData, pin } = splitStudentPin(profileData);
     const cleaned = cleanFirestoreData({
-      ...profileData,
+      ...docData,
       stockShares: sanitizeStockSharesMap(profileData.stockShares)
     });
-    await setDoc(studentRef, cleaned, getReplaceTopLevelMergeOptions(cleaned));
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'classes', classCode, 'students', student.id), cleaned, getReplaceTopLevelMergeOptions(cleaned));
+    if (pin) batch.set(secretRef(classCode, student.id), { pin }, { merge: true });
+    await batch.commit();
   } catch (err) {
     console.warn('Firestore syncStudentProfileFromTeacher error:', err);
   }
 }
 
 /**
- * Targeted non-financial update from teacher (PIN, coupons, name, number, roundHistory)
+ * Targeted non-financial update (PIN, coupons, name, number, roundHistory).
  * NEVER overwrites live cash, savings, debt, stockShares, or balanceVersion!
+ * A `pin` value is written to the secrets doc, never to the public student doc.
  */
 export async function syncStudentNonBalanceFieldsFromTeacher(
   classCode: string,
@@ -320,12 +855,15 @@ export async function syncStudentNonBalanceFieldsFromTeacher(
 ): Promise<boolean> {
   if (!classCode || !studentId) return false;
   try {
-    const studentRef = doc(db, 'classes', classCode, 'students', studentId);
-    const cleaned = cleanFirestoreData({
-      ...fields,
-      updatedAtMs: Date.now()
-    });
-    await setDoc(studentRef, cleaned, { merge: true });
+    const { docData, pin } = splitStudentPin(fields);
+    const batch = writeBatch(db);
+    if (pin) batch.set(secretRef(classCode, studentId), { pin }, { merge: true });
+    batch.set(
+      doc(db, 'classes', classCode, 'students', studentId),
+      cleanFirestoreData({ ...docData, updatedAtMs: Date.now() }),
+      { merge: true }
+    );
+    await batch.commit();
     return true;
   } catch (err) {
     console.warn('Firestore syncStudentNonBalanceFieldsFromTeacher error:', err);
@@ -339,19 +877,20 @@ export async function syncStudentNonBalanceFieldsFromTeacher(
 export async function syncMultipleStudentProfilesFromTeacher(classCode: string, students: Student[]) {
   if (!classCode || !students || students.length === 0) return;
   try {
-    const chunkSize = 400;
+    const chunkSize = 200; // up to 2 writes per student (profile + PIN secret)
     for (let i = 0; i < students.length; i += chunkSize) {
       const chunk = students.slice(i, i + chunkSize);
       const batch = writeBatch(db);
       chunk.forEach((student) => {
         if (!student.id) return;
-        const studentRef = doc(db, 'classes', classCode, 'students', student.id);
         const { isOnline, lastSeen, lastActive, ...profileData } = student;
+        const { docData, pin } = splitStudentPin(profileData);
         const cleaned = cleanFirestoreData({
-          ...profileData,
+          ...docData,
           stockShares: sanitizeStockSharesMap(profileData.stockShares)
         });
-        batch.set(studentRef, cleaned, getReplaceTopLevelMergeOptions(cleaned));
+        batch.set(doc(db, 'classes', classCode, 'students', student.id), cleaned, getReplaceTopLevelMergeOptions(cleaned));
+        if (pin) batch.set(secretRef(classCode, student.id), { pin }, { merge: true });
       });
       await batch.commit();
     }
@@ -373,15 +912,16 @@ export async function syncMultipleStudentNonBalanceFieldsFromTeacher(
 ) {
   if (!classCode || !updates || updates.length === 0) return;
   try {
-    const chunkSize = 400;
+    const chunkSize = 200;
     const nowMs = Date.now();
     for (let i = 0; i < updates.length; i += chunkSize) {
       const chunk = updates.slice(i, i + chunkSize);
       const batch = writeBatch(db);
       chunk.forEach(({ studentId, fields }) => {
         if (!studentId) return;
-        const studentRef = doc(db, 'classes', classCode, 'students', studentId);
-        batch.set(studentRef, cleanFirestoreData({ ...fields, updatedAtMs: nowMs }), { merge: true });
+        const { docData, pin } = splitStudentPin(fields);
+        if (pin) batch.set(secretRef(classCode, studentId), { pin }, { merge: true });
+        batch.set(doc(db, 'classes', classCode, 'students', studentId), cleanFirestoreData({ ...docData, updatedAtMs: nowMs }), { merge: true });
       });
       await batch.commit();
     }
@@ -391,28 +931,80 @@ export async function syncMultipleStudentNonBalanceFieldsFromTeacher(
 }
 
 /**
- * Save multiple students to Firestore in a batch (e.g. bulk add, initial seed)
+ * Save multiple students to Firestore in a batch (e.g. bulk add, initial seed, backup restore)
  */
 export async function saveMultipleStudentsToFirestore(classCode: string, students: Student[]) {
   if (!classCode || !students || students.length === 0) return;
   try {
-    const chunkSize = 400;
+    const chunkSize = 200;
     for (let i = 0; i < students.length; i += chunkSize) {
       const chunk = students.slice(i, i + chunkSize);
       const batch = writeBatch(db);
       chunk.forEach((student) => {
-        const studentRef = doc(db, 'classes', classCode, 'students', student.id);
-        const cleaned = cleanFirestoreData({
-          ...student,
+        const { docData, pin } = splitStudentPin(student);
+        batch.set(doc(db, 'classes', classCode, 'students', student.id), cleanFirestoreData({
+          ...docData,
           stockShares: sanitizeStockSharesMap(student.stockShares)
-        });
-        batch.set(studentRef, cleaned);
+        }));
+        if (pin) batch.set(secretRef(classCode, student.id), { pin }, { merge: true });
       });
       await batch.commit();
     }
   } catch (err) {
     console.warn('Firestore saveMultipleStudents error:', err);
   }
+}
+
+/** Teacher-only: read every student's PIN for this class. */
+export async function getClassStudentPins(classCode: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  if (!classCode) return out;
+  try {
+    const snap = await getDocs(collection(db, 'classes', classCode, 'secrets'));
+    snap.forEach(d => {
+      const pin = d.data()?.pin;
+      if (pin !== undefined && pin !== null && String(pin) !== '') out[d.id] = String(pin);
+    });
+  } catch (err) {
+    console.warn('getClassStudentPins error:', err);
+  }
+  return out;
+}
+
+/**
+ * Teacher-only one-time migration: moves legacy `pin` fields out of the public student documents
+ * into `classes/{code}/secrets/{studentId}` and gives PIN-less students the default 1234.
+ * Returns the resulting PIN map so the teacher UI can keep showing PINs.
+ */
+export async function migrateClassPinsToSecrets(classCode: string): Promise<Record<string, string>> {
+  const pins = await getClassStudentPins(classCode);
+  try {
+    const studentsSnap = await getDocs(collection(db, 'classes', classCode, 'students'));
+    const ops: Array<{ id: string; legacyPin?: string }> = [];
+    studentsSnap.forEach(d => {
+      const raw = d.data() || {};
+      const hasLegacy = raw.pin !== undefined && raw.pin !== null;
+      if (hasLegacy || !pins[d.id]) {
+        ops.push({ id: d.id, legacyPin: hasLegacy ? String(raw.pin).trim() : undefined });
+      }
+    });
+    for (let i = 0; i < ops.length; i += 200) {
+      const batch = writeBatch(db);
+      ops.slice(i, i + 200).forEach(({ id, legacyPin }) => {
+        if (!pins[id]) {
+          pins[id] = legacyPin || '1234';
+          batch.set(secretRef(classCode, id), { pin: pins[id] }, { merge: true });
+        }
+        if (legacyPin !== undefined) {
+          batch.update(doc(db, 'classes', classCode, 'students', id), { pin: deleteField() });
+        }
+      });
+      await batch.commit();
+    }
+  } catch (err) {
+    console.warn('migrateClassPinsToSecrets error:', err);
+  }
+  return pins;
 }
 
 /**
@@ -429,7 +1021,7 @@ export function sanitizeFirestoreStudent(data: any, docId: string): Student {
     number: isNaN(num) ? 1 : num,
     name: String(data?.name || '학생'),
     username: data?.username || `student_${String(isNaN(num) ? 1 : num).padStart(2, '0')}`,
-    pin: data?.pin !== undefined && data?.pin !== null ? String(data.pin) : '1234',
+    pin: data?.pin !== undefined && data?.pin !== null ? String(data.pin) : '',
     cash: parsedCash,
     savings: parsedSavings,
     debt: parsedDebt,
@@ -766,15 +1358,15 @@ export function subscribeToTransactions(
 }
 
 /**
- * Register or update teacher account in Firestore
+ * Update a teacher profile document (never stores a password).
+ * New-style accounts are keyed by their Firebase Auth uid; legacy docs by their old id.
  */
 export async function saveTeacherToFirestore(teacher: TeacherAccount) {
-  if (!teacher.email && !teacher.teacherId) return;
+  if (!teacher.uid && !teacher.email && !teacher.teacherId) return;
   try {
-    const teacherId = teacher.teacherId || teacher.email.replace(/[@.]/g, '_');
-    const teacherRef = doc(db, 'teachers', teacherId);
-    const cleaned = cleanFirestoreData(teacher);
-    await setDoc(teacherRef, cleaned, { merge: true });
+    const docId = teacher.uid || teacher.teacherId || teacher.email.replace(/[@.]/g, '_');
+    const { password: _pw, ...rest } = teacher as any;
+    await setDoc(doc(db, 'teachers', docId), cleanFirestoreData(rest), { merge: true });
   } catch (err) {
     console.warn('Firestore saveTeacher error:', err);
   }
@@ -822,26 +1414,6 @@ export async function getTeacherFromFirestore(identifier: string): Promise<Teach
       console.warn('Firestore getTeacher error:', err);
     }
     return null;
-  }
-}
-
-/**
- * Update teacher password in Firestore
- */
-export async function updateTeacherPasswordInFirestore(teacherId: string, newPassword: string): Promise<boolean> {
-  if (!teacherId || !newPassword) return false;
-  try {
-    const docId = teacherId.replace(/[@.]/g, '_');
-    const teacherRef = doc(db, 'teachers', docId);
-    await setDoc(teacherRef, { password: newPassword }, { merge: true });
-    
-    // Also try direct teacherId
-    const directRef = doc(db, 'teachers', teacherId);
-    await setDoc(directRef, { password: newPassword }, { merge: true });
-    return true;
-  } catch (err) {
-    console.warn('Firestore updateTeacherPassword error:', err);
-    return false;
   }
 }
 
@@ -2514,7 +3086,9 @@ export async function fetchAllTeachersFromFirestore(): Promise<TeacherAccount[]>
       if (data && (data.email || data.teacherId || data.name)) {
         list.push({
           ...data,
-          teacherId: data.teacherId || d.id
+          teacherId: data.teacherId || d.id,
+          // uid-keyed docs have no password field; legacy docs still carry one until migrated
+          uid: data.uid || (data.password === undefined ? d.id : undefined)
         });
       }
     });
