@@ -7,7 +7,7 @@ interface RebalanceModalProps {
 }
 
 export const RebalanceModal: React.FC<RebalanceModalProps> = ({ isOpen, onClose }) => {
-  const { currentStudent, calculateTotalAssets, state, rebalancePortfolio, lastActionError, clearLastActionError } = useClassEconomy();
+  const { currentStudent, calculateTotalAssets, state, rebalancePortfolio, lastActionError, getLastActionError, clearLastActionError } = useClassEconomy();
 
   const [cashPct, setCashPct] = useState<number>(30);
   const [savingsPct, setSavingsPct] = useState<number>(40);
@@ -68,7 +68,7 @@ export const RebalanceModal: React.FC<RebalanceModalProps> = ({ isOpen, onClose 
           onClose();
         }, 1500);
       } else {
-        setError(lastActionError || '리밸런싱 실행에 실패했습니다. (거래 정지 상태를 확인하세요)');
+        setError(getLastActionError() || '리밸런싱 실행에 실패했습니다. (거래 정지 상태를 확인하세요)');
       }
     } finally {
       setIsSubmitting(false);

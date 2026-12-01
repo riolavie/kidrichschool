@@ -8,7 +8,7 @@ interface SavingsModalProps {
 }
 
 export const SavingsModal: React.FC<SavingsModalProps> = ({ isOpen, onClose, defaultMode = 'deposit' }) => {
-  const { currentStudent, depositSavings, withdrawSavings, state, lastActionError, clearLastActionError } = useClassEconomy();
+  const { currentStudent, depositSavings, withdrawSavings, state, lastActionError, getLastActionError, clearLastActionError } = useClassEconomy();
   const [mode, setMode] = useState<'deposit' | 'withdraw'>(defaultMode);
   const [amountStr, setAmountStr] = useState<string>('1000');
   const [error, setError] = useState('');
@@ -68,7 +68,7 @@ export const SavingsModal: React.FC<SavingsModalProps> = ({ isOpen, onClose, def
             onClose();
           }, 1200);
         } else {
-          setError(lastActionError || '입금 처리에 실패했습니다. (보유 현금 또는 거래 정지 상태 확인)');
+          setError(getLastActionError() || '입금 처리에 실패했습니다. (보유 현금 또는 거래 정지 상태 확인)');
         }
       } finally {
         setIsSubmitting(false);
@@ -88,7 +88,7 @@ export const SavingsModal: React.FC<SavingsModalProps> = ({ isOpen, onClose, def
             onClose();
           }, 1200);
         } else {
-          setError(lastActionError || '출금 처리에 실패했습니다. (예금 잔액 또는 거래 정지 상태 확인)');
+          setError(getLastActionError() || '출금 처리에 실패했습니다. (예금 잔액 또는 거래 정지 상태 확인)');
         }
       } finally {
         setIsSubmitting(false);

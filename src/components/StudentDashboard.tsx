@@ -21,7 +21,7 @@ export const StudentDashboard: React.FC = () => {
     isSyncing,
     lastSyncedAt,
     refreshClassData,
-    lastActionError,
+    lastActionError, getLastActionError,
     clearLastActionError
   } = useClassEconomy();
 
@@ -51,7 +51,7 @@ export const StudentDashboard: React.FC = () => {
       if (ok) {
         setShopToast({ type: 'success', text: `${item.name} 결제 완료! 쿠폰함에 추가되었습니다.` });
       } else {
-        setShopToast({ type: 'error', text: lastActionError || '보유 현금이 부족하거나 구매에 실패했습니다.' });
+        setShopToast({ type: 'error', text: getLastActionError() || '보유 현금이 부족하거나 구매에 실패했습니다.' });
       }
       setTimeout(() => setShopToast(null), 3500);
     } finally {

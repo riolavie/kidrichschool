@@ -8,7 +8,7 @@ interface SendMoneyModalProps {
 }
 
 export const SendMoneyModal: React.FC<SendMoneyModalProps> = ({ isOpen, onClose, defaultTarget }) => {
-  const { currentStudent, currentTeacher, transferMoney, state, lastActionError, clearLastActionError } = useClassEconomy();
+  const { currentStudent, currentTeacher, transferMoney, state, lastActionError, getLastActionError, clearLastActionError } = useClassEconomy();
   const teacherDisplayName = state.teacherName
     ? `${state.teacherName} 선생님`
     : (currentTeacher?.name ? `${currentTeacher.name} 선생님` : '선생님');
@@ -54,7 +54,7 @@ export const SendMoneyModal: React.FC<SendMoneyModalProps> = ({ isOpen, onClose,
           onClose();
         }, 1200);
       } else {
-        setError(lastActionError || '송금에 실패했습니다. (보유 현금 또는 거래 상태 확인)');
+        setError(getLastActionError() || '송금에 실패했습니다. (보유 현금 또는 거래 상태 확인)');
       }
     } finally {
       setIsSubmitting(false);

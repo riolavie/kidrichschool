@@ -2,6 +2,7 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getFirestore,
   initializeFirestore,
+  connectFirestoreEmulator,
   memoryLocalCache,
   setLogLevel,
   doc,
@@ -17,6 +18,7 @@ import {
   writeBatch,
   runTransaction,
   updateDoc,
+  deleteField,
   FieldPath,
   SetOptions,
   Unsubscribe
@@ -130,6 +132,17 @@ try {
   firestoreInstance = dbIdArg ? getFirestore(app, dbIdArg) : getFirestore(app);
 }
 export const db = firestoreInstance;
+
+// Local testing only: set VITE_FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 to use the Firestore emulator
+const emulatorHost = import.meta.env.VITE_FIRESTORE_EMULATOR_HOST as string | undefined;
+if (emulatorHost) {
+  const [host, port] = emulatorHost.split(':');
+  try {
+    connectFirestoreEmulator(db, host, Number(port) || 8080);
+  } catch (e) {
+    console.warn('Firestore emulator connect error:', e);
+  }
+}
 
 // Firestore Quota and error backoff guard
 let quotaExceededUntil = 0;
@@ -704,15 +717,40 @@ export function subscribeToSingleStudent(
 }
 
 /**
- * Plan A: Real-time student list streaming removed to save Firestore read quota.
- * Student records are updated on demand when teacher clicks refresh or during initial load.
+ * Real-time roster listener for the TEACHER dashboard.
+ * Firestore only bills reads for documents that actually changed after the first snapshot, so this is
+ * both faster (student trades appear within ~1s) and cheaper than re-fetching the whole roster on a timer.
  */
 export function subscribeToStudents(
-  _classCode: string,
-  _onUpdate: (students: Student[]) => void
+  classCode: string,
+  onUpdate: (students: Student[]) => void,
+  onError?: (err: any) => void
 ): Unsubscribe {
-  // Plan A: Disabled to prevent background loop reads
-  return () => {};
+  if (!classCode || isFirestoreQuotaExceeded()) {
+    return () => {};
+  }
+  try {
+    const colRef = collection(db, 'classes', classCode, 'students');
+    return onSnapshot(
+      colRef,
+      (snap) => {
+        const list: Student[] = [];
+        snap.forEach((d) => list.push(sanitizeFirestoreStudent(d.data(), d.id)));
+        onUpdate(list);
+      },
+      (err) => {
+        if (checkAndHandleFirestoreError(err)) {
+          console.info('Student roster subscription paused due to quota.');
+        } else {
+          console.warn('subscribeToStudents error:', err);
+        }
+        onError?.(err);
+      }
+    );
+  } catch (err) {
+    console.warn('subscribeToStudents setup error:', err);
+    return () => {};
+  }
 }
 
 /**
@@ -1438,19 +1476,20 @@ export async function runAtomicRebalance(
             const currentVal = toSafeShares(currentSharesMap[st.id] || 0) * (st.currentPrice || 0);
             const ratio = currentVal / currentTotalStock;
             const targetValForStock = targetStockVal * ratio;
-            newShares[st.id] = Math.floor(targetValForStock / Math.max(1, st.currentPrice || 1));
+            newShares[st.id] = calcBuySharesFromAmount(Math.floor(targetValForStock), st.currentPrice || 0);
           });
         } else {
           const perStockVal = targetStockVal / stocksList.length;
           stocksList.forEach(st => {
-            newShares[st.id] = Math.floor(perStockVal / Math.max(1, st.currentPrice || 1));
+            newShares[st.id] = calcBuySharesFromAmount(Math.floor(perStockVal), st.currentPrice || 0);
           });
         }
       }
 
       const cleanedShares = sanitizeStockSharesMap(newShares);
-      const actualStockVal = toSafeInt(
-        stocksList.reduce((sum, st) => sum + (cleanedShares[st.id] || 0) * (st.currentPrice || 0), 0)
+      // Floor so the stock value credited never exceeds what was actually converted (1원 precision)
+      const actualStockVal = Math.floor(
+        stocksList.reduce((sum, st) => sum + (cleanedShares[st.id] || 0) * (st.currentPrice || 0), 0) + 1e-6
       );
       const actualSavingsAmt = Math.min(Math.max(0, totalAssets - actualStockVal), targetSavingsAmt);
       const actualCashAmt = Math.max(0, totalAssets - actualStockVal - actualSavingsAmt);
@@ -1604,9 +1643,13 @@ export async function runAtomicForgiveStudentDebt(
 }
 
 /**
- * Atomic Teacher Round Settlement:
- * Always fetches LATEST students & class doc directly from Firestore BEFORE calculating interest,
- * preventing stale teacher roster cache from overwriting student trades/deposits!
+ * Atomic Teacher Round Settlement (per-student Firestore transactions).
+ *
+ * - Every student is settled inside its OWN runTransaction against the LIVE document, so trades a
+ *   student makes while the teacher is settling are never overwritten (no read-then-blind-write).
+ * - A `pendingSettlement` marker on the class doc + `lastSettlementId` on each student make the
+ *   operation idempotent: if the network drops halfway, running settlement again finishes the
+ *   remaining students without paying interest twice.
  */
 export interface AtomicSettlementResult {
   ok: boolean;
@@ -1620,9 +1663,14 @@ export interface AtomicSettlementResult {
   scheduledScenarios?: ScheduledRoundScenario[];
   previousClassSnapshot?: Partial<ClassEconomyState>;
   previousStudents?: Student[];
+  settlementId?: string;
+  interestByStudent?: Record<string, number>;
+  failedStudentIds?: string[];
   fallbackToLocal?: boolean;
   error?: string;
 }
+
+const PENDING_SETTLEMENT_RESUME_MS = 30 * 60 * 1000;
 
 export async function runAtomicTeacherSettlement(
   classCode: string,
@@ -1642,43 +1690,57 @@ export async function runAtomicTeacherSettlement(
   }
 
   try {
-    const [liveClass, liveStudents] = await Promise.all([
-      getClassFromFirestore(classCode),
-      getStudentsFromFirestore(classCode)
-    ]);
+    const classRef = doc(db, 'classes', classCode);
 
-    const prevRound = liveClass?.currentRound ?? fallbackState.currentRound;
-    const totalRounds = liveClass?.totalRounds ?? fallbackState.totalRounds;
-    const prevDepositRate = liveClass?.depositInterestRate ?? fallbackState.depositInterestRate;
+    // 1. Claim (or resume) a settlement id on the class document
+    const claim = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(classRef);
+      const data = snap.exists() ? (snap.data() as any) : {};
+      const currentRound = Number(data?.currentRound ?? fallbackState.currentRound) || 1;
+      const pending = data?.pendingSettlement;
+      const nowMs = Date.now();
+      if (
+        pending &&
+        typeof pending.id === 'string' &&
+        pending.prevRound === currentRound &&
+        nowMs - Number(pending.startedAtMs || 0) < PENDING_SETTLEMENT_RESUME_MS
+      ) {
+        return { id: pending.id as string, data, resumed: true };
+      }
+      const id = `settle-${currentRound}-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+      tx.set(classRef, { pendingSettlement: { id, prevRound: currentRound, startedAtMs: nowMs } }, { merge: true });
+      return { id, data, resumed: false };
+    });
+
+    const liveClass = claim.data as Partial<ClassEconomyState>;
+    const settlementId = claim.id;
+
+    const prevRound = Number(liveClass?.currentRound ?? fallbackState.currentRound) || 1;
+    const totalRounds = Number(liveClass?.totalRounds ?? fallbackState.totalRounds) || 10;
+    const prevDepositRate = Number(liveClass?.depositInterestRate ?? fallbackState.depositInterestRate) || 0;
     const prevNewsMessage = liveClass?.newsMessage ?? fallbackState.newsMessage;
-    const prevStocks = (liveClass?.stocks && liveClass.stocks.length > 0) ? liveClass.stocks : fallbackState.stocks;
-    const prevScenarios = Array.isArray(liveClass?.scheduledScenarios)
+    const prevStocks: StockInfo[] = (Array.isArray(liveClass?.stocks) && liveClass!.stocks!.length > 0) ? liveClass!.stocks! : fallbackState.stocks;
+    const prevScenarios: ScheduledRoundScenario[] = Array.isArray(liveClass?.scheduledScenarios)
       ? liveClass!.scheduledScenarios!
       : (fallbackState.scheduledScenarios || []);
-    const baseStudents = (liveStudents && liveStudents.length > 0)
-      ? deduplicateStudents(liveStudents).unique
-      : deduplicateStudents(fallbackState.students).unique;
-
     const currencyUnit = liveClass?.currencyUnit ?? fallbackState.currencyUnit ?? '원';
+
     const nextRound = options.targetRoundOverride !== undefined
       ? Math.min(totalRounds, Math.max(1, options.targetRoundOverride))
       : Math.min(totalRounds, prevRound + 1);
-    const effectiveDepositRate = options.depositRate !== undefined ? options.depositRate : prevDepositRate;
+    const effectiveDepositRate = options.depositRate !== undefined && Number.isFinite(options.depositRate)
+      ? options.depositRate
+      : prevDepositRate;
 
     let updatedStocks = prevStocks;
     if (options.stockPrices && Object.keys(options.stockPrices).length > 0) {
       updatedStocks = prevStocks.map(st => {
         const newPrice = options.stockPrices![st.id];
         if (newPrice !== undefined && !isNaN(newPrice) && newPrice > 0) {
-          const cleanPrice = toSafeInt(newPrice, st.currentPrice);
+          const cleanPrice = Math.max(1, toSafeInt(newPrice, st.currentPrice));
           const prevPrice = toSafeInt(st.currentPrice, cleanPrice);
           const changeRate = prevPrice > 0 ? parseFloat((((cleanPrice - prevPrice) / prevPrice) * 100).toFixed(1)) : 0;
-          return {
-            ...st,
-            previousPrice: prevPrice,
-            currentPrice: cleanPrice,
-            changeRate
-          };
+          return { ...st, previousPrice: prevPrice, currentPrice: cleanPrice, changeRate };
         }
         return st;
       });
@@ -1694,73 +1756,124 @@ export async function runAtomicTeacherSettlement(
     const nowIso = new Date().toISOString();
     const nowFormatted = nowIso.replace('T', ' ').substring(0, 16);
     const nowTime = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
-    const nowMs = Date.now();
+
+    // 2. Determine the live roster (errors propagate so we never settle against a stale cache)
+    const rosterSnap = await getDocs(collection(db, 'classes', classCode, 'students'));
+    const rosterList: Student[] = [];
+    rosterSnap.forEach(d => rosterList.push(sanitizeFirestoreStudent(d.data(), d.id)));
+    const baseStudents = deduplicateStudents(rosterList).unique;
+
     const newTransactions: Transaction[] = [];
+    const updatedStudents: Student[] = [];
+    const previousStudents: Student[] = [];
+    const interestByStudent: Record<string, number> = {};
+    const failedStudentIds: string[] = [];
 
-    const updatedStudents: Student[] = baseStudents.map(student => {
-      const liveCash = toSafeInt(student.cash);
-      const liveSavings = toSafeInt(student.savings);
-      const liveDebt = toSafeInt(student.debt);
-      const liveShares = sanitizeStockSharesMap(student.stockShares);
+    const settleOne = async (studentId: string) => {
+      const studentRef = doc(db, 'classes', classCode, 'students', studentId);
+      return runTransaction(db, async (tx) => {
+        const snap = await tx.get(studentRef);
+        if (!snap.exists()) return null;
+        const raw = snap.data() as Record<string, any>;
+        const student = sanitizeFirestoreStudent(raw, studentId);
+        if (raw.lastSettlementId === settlementId) {
+          // Already settled by an earlier (interrupted) attempt of this same settlement
+          return { before: student, after: student, earnedInterest: Number(raw.lastSettlementInterest) || 0, skipped: true };
+        }
 
-      const earnedInterest = shouldSettle ? toSafeInt(liveSavings * (effectiveDepositRate / 100)) : 0;
-      const newSavings = liveSavings + earnedInterest;
-      const stockVal = toSafeInt(
-        updatedStocks.reduce((sum, st) => sum + (liveShares[st.id] || 0) * (st.currentPrice || 0), 0)
-      );
-      const totalAssets = Math.round(liveCash + newSavings + stockVal - liveDebt);
+        const liveCash = toSafeInt(student.cash);
+        const liveSavings = toSafeInt(student.savings);
+        const liveDebt = toSafeInt(student.debt);
+        const liveShares = sanitizeStockSharesMap(student.stockShares);
 
-      const prevSnapshots = Array.isArray(student.roundHistory) ? [...student.roundHistory] : [];
-      const prevSnap = prevSnapshots.find(s => s.round === prevRound - 1);
-      const prevTotal = prevSnap ? prevSnap.totalAssets : (liveCash + liveSavings);
-      const changeAmount = totalAssets - prevTotal;
-      const changeRate = prevTotal > 0 ? parseFloat(((changeAmount / prevTotal) * 100).toFixed(1)) : 0;
+        const earnedInterest = shouldSettle ? toSafeInt(liveSavings * (effectiveDepositRate / 100)) : 0;
+        const newSavings = liveSavings + earnedInterest;
+        const stockVal = toSafeInt(
+          updatedStocks.reduce((sum, st) => sum + (liveShares[st.id] || 0) * (st.currentPrice || 0), 0)
+        );
+        const totalAssets = Math.round(liveCash + newSavings + stockVal - liveDebt);
 
-      const newSnapshot: StudentRoundSnapshot = {
-        round: prevRound,
-        cash: liveCash,
-        savings: newSavings,
-        stockValue: stockVal,
-        debt: liveDebt,
-        totalAssets,
-        changeAmount,
-        changeRate,
-        timestamp: nowFormatted,
-        notes: shouldSettle
-          ? (earnedInterest > 0 ? `이자 +${earnedInterest.toLocaleString()}${currencyUnit} 지급` : '정산 완료')
-          : `Round ${nextRound} 예약 시나리오 전환`
-      };
+        const prevSnapshots = Array.isArray(student.roundHistory) ? [...student.roundHistory] : [];
+        const prevSnap = prevSnapshots.find(s => s.round === prevRound - 1);
+        const prevTotal = prevSnap ? prevSnap.totalAssets : (liveCash + liveSavings);
+        const changeAmount = totalAssets - prevTotal;
+        const changeRate = prevTotal > 0 ? parseFloat(((changeAmount / prevTotal) * 100).toFixed(1)) : 0;
 
-      const updatedRoundHistory = [...prevSnapshots.filter(s => s.round !== prevRound), newSnapshot]
-        .sort((a, b) => a.round - b.round);
-
-      if (earnedInterest > 0) {
-        newTransactions.push({
-          id: `tx-interest-${nowMs}-${student.id}`,
-          studentId: student.id,
-          studentName: student.name,
-          type: 'deposit',
-          amount: earnedInterest,
+        const newSnapshot: StudentRoundSnapshot = {
           round: prevRound,
-          description: `Round ${prevRound} 예금 이자 지급 (+${effectiveDepositRate.toFixed(1)}%)`,
-          timestamp: nowTime
-        });
-      }
+          cash: liveCash,
+          savings: newSavings,
+          stockValue: stockVal,
+          debt: liveDebt,
+          totalAssets,
+          changeAmount,
+          changeRate,
+          timestamp: nowFormatted,
+          notes: shouldSettle
+            ? (earnedInterest > 0 ? `이자 +${earnedInterest.toLocaleString()}${currencyUnit} 지급` : '정산 완료')
+            : `Round ${nextRound} 예약 시나리오 전환`
+        };
 
+        const updated: Student = {
+          ...student,
+          cash: liveCash,
+          savings: newSavings,
+          debt: liveDebt,
+          stockShares: liveShares,
+          roundHistory: [...prevSnapshots.filter(s => s.round !== prevRound), newSnapshot].sort((a, b) => a.round - b.round),
+          recentActivity: earnedInterest > 0
+            ? `Round ${prevRound} 예금 이자 +${earnedInterest.toLocaleString()}${currencyUnit}`
+            : `Round ${nextRound} 시작 (자산 변동 갱신)`,
+          balanceVersion: (student.balanceVersion || 0) + 1,
+          updatedAtMs: Date.now()
+        };
+        const fullDoc = buildFullStudentDocForTx(raw, updated);
+        fullDoc.lastSettlementId = settlementId;
+        fullDoc.lastSettlementInterest = earnedInterest;
+        tx.set(studentRef, fullDoc);
+        return { before: student, after: updated, earnedInterest, skipped: false };
+      });
+    };
+
+    const chunkSize = 10;
+    for (let i = 0; i < baseStudents.length; i += chunkSize) {
+      const chunk = baseStudents.slice(i, i + chunkSize);
+      const results = await Promise.allSettled(chunk.map(s => settleOne(s.id)));
+      results.forEach((r, idx) => {
+        const sid = chunk[idx].id;
+        if (r.status === 'rejected') {
+          failedStudentIds.push(sid);
+          console.warn('Settlement failed for student', sid, r.reason);
+          return;
+        }
+        if (!r.value) return;
+        const { before, after, earnedInterest, skipped } = r.value;
+        updatedStudents.push(after);
+        previousStudents.push(before);
+        interestByStudent[after.id] = earnedInterest;
+        if (earnedInterest > 0 && !skipped) {
+          newTransactions.push({
+            id: `tx-interest-${Date.now()}-${after.id}`,
+            studentId: after.id,
+            studentName: after.name,
+            type: 'deposit',
+            amount: earnedInterest,
+            round: prevRound,
+            description: `Round ${prevRound} 예금 이자 지급 (+${effectiveDepositRate.toFixed(1)}%)`,
+            timestamp: nowTime
+          });
+        }
+      });
+    }
+
+    if (failedStudentIds.length > 0) {
+      // Leave the round unchanged + pendingSettlement in place so a retry resumes safely.
       return {
-        ...student,
-        cash: liveCash,
-        savings: newSavings,
-        debt: liveDebt,
-        stockShares: liveShares,
-        roundHistory: updatedRoundHistory,
-        recentActivity: earnedInterest > 0
-          ? `Round ${prevRound} 예금 이자 +${earnedInterest.toLocaleString()}${currencyUnit}`
-          : `Round ${nextRound} 시작 (자산 변동 갱신)`,
-        balanceVersion: (student.balanceVersion || 0) + 1,
-        updatedAtMs: nowMs
+        ok: false,
+        failedStudentIds,
+        error: `${failedStudentIds.length}명의 학생 정산이 네트워크 문제로 완료되지 않았습니다. 라운드는 아직 넘어가지 않았으니 다시 한 번 정산 버튼을 눌러 주세요. (이미 정산된 학생에게 이자가 두 번 지급되지 않습니다)`
       };
-    });
+    }
 
     const updatedScenarios = options.markScenarioIdExecuted
       ? prevScenarios.map(sc =>
@@ -1770,23 +1883,34 @@ export async function runAtomicTeacherSettlement(
         )
       : prevScenarios;
 
-    // 1. Write student batches atomically (preserving live online presence fields)
-    await syncMultipleStudentProfilesFromTeacher(classCode, updatedStudents);
-
-    // 2. Write updated class doc
-    const classRef = doc(db, 'classes', classCode);
+    // 3. Advance the class document & release the pending marker
     await setDoc(
       classRef,
-      cleanFirestoreData({
-        currentRound: nextRound,
-        depositInterestRate: effectiveDepositRate,
-        newsMessage: effectiveNews,
-        stocks: updatedStocks,
-        scheduledScenarios: updatedScenarios,
-        updatedAt: nowIso
-      }),
+      {
+        ...cleanFirestoreData({
+          currentRound: nextRound,
+          depositInterestRate: effectiveDepositRate,
+          newsMessage: effectiveNews,
+          stocks: updatedStocks,
+          scheduledScenarios: updatedScenarios,
+          lastSettlement: {
+            id: settlementId,
+            prevRound,
+            nextRound,
+            prevDepositRate,
+            prevNewsMessage: prevNewsMessage || '',
+            prevStocks,
+            prevScenarios,
+            settledAtMs: Date.now()
+          },
+          updatedAt: nowIso
+        }),
+        pendingSettlement: deleteField()
+      },
       { merge: true }
     );
+
+    updatedStudents.sort((a, b) => (a.number || 0) - (b.number || 0));
 
     return {
       ok: true,
@@ -1805,14 +1929,102 @@ export async function runAtomicTeacherSettlement(
         stocks: prevStocks,
         scheduledScenarios: prevScenarios
       },
-      previousStudents: baseStudents
+      previousStudents,
+      settlementId,
+      interestByStudent
     };
   } catch (err: any) {
     if (isQuotaOrNetworkFailure(err)) {
-      return { ok: false, fallbackToLocal: true };
+      return {
+        ok: false,
+        error: '인터넷 연결이 불안정하여 정산을 완료하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요. (다시 시도해도 이자가 중복 지급되지 않습니다)'
+      };
     }
     console.warn('runAtomicTeacherSettlement error:', err);
     return { ok: false, error: '라운드 정산 중 오류가 발생했습니다.' };
+  }
+}
+
+/**
+ * Undo the most recent settlement: per-student transactions subtract ONLY the interest that settlement
+ * paid (any trades made afterwards are preserved), restore the previous round snapshot, then roll the
+ * class document back to the pre-settlement round / rate / prices.
+ */
+export async function runAtomicUndoSettlement(
+  classCode: string,
+  settlementId: string,
+  previousStudents: Student[]
+): Promise<{ ok: boolean; students?: Student[]; classFields?: Partial<ClassEconomyState>; error?: string }> {
+  if (!classCode) return { ok: false, error: '되돌릴 정산 정보가 없습니다.' };
+  try {
+    const classRef = doc(db, 'classes', classCode);
+    const classSnap = await getDoc(classRef);
+    const last = classSnap.exists() ? (classSnap.data() as any)?.lastSettlement : null;
+    if (!last || (settlementId && last.id !== settlementId)) {
+      return { ok: false, error: '되돌릴 수 있는 최근 정산 기록이 없거나, 이미 다른 정산이 진행되었습니다.' };
+    }
+    // Empty id = "undo the latest settlement" (e.g. after a page reload lost the in-memory id)
+    settlementId = last.id;
+
+    const prevMap = new Map(previousStudents.map(s => [s.id, s]));
+    const rosterSnap = await getDocs(collection(db, 'classes', classCode, 'students'));
+    const ids: string[] = [];
+    rosterSnap.forEach(d => ids.push(d.id));
+
+    const restored: Student[] = [];
+    const chunkSize = 10;
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const chunk = ids.slice(i, i + chunkSize);
+      const results = await Promise.all(chunk.map(id => {
+        const ref = doc(db, 'classes', classCode, 'students', id);
+        return runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) return null;
+          const raw = snap.data() as Record<string, any>;
+          const cur = sanitizeFirestoreStudent(raw, id);
+          if (raw.lastSettlementId !== settlementId) return cur;
+          const interest = toSafeInt(raw.lastSettlementInterest, 0);
+          const prev = prevMap.get(id);
+          const prevSnapForRound = prev?.roundHistory?.find(s => s.round === last.prevRound);
+          const history = (cur.roundHistory || []).filter(s => s.round !== last.prevRound);
+          if (prevSnapForRound) history.push(prevSnapForRound);
+          history.sort((a, b) => a.round - b.round);
+          const updated: Student = {
+            ...cur,
+            savings: Math.max(0, toSafeInt(cur.savings) - interest),
+            roundHistory: history,
+            recentActivity: '라운드 정산 취소 (이자 회수)',
+            balanceVersion: (cur.balanceVersion || 0) + 1,
+            updatedAtMs: Date.now()
+          };
+          const fullDoc = buildFullStudentDocForTx(raw, updated);
+          // tx.set() without merge replaces the whole document, so omitting these keys removes them
+          delete fullDoc.lastSettlementId;
+          delete fullDoc.lastSettlementInterest;
+          tx.set(ref, fullDoc);
+          return updated;
+        });
+      }));
+      results.forEach(r => { if (r) restored.push(r); });
+    }
+
+    const classFields: Partial<ClassEconomyState> = {
+      currentRound: last.prevRound,
+      depositInterestRate: last.prevDepositRate,
+      newsMessage: last.prevNewsMessage,
+      stocks: last.prevStocks,
+      scheduledScenarios: last.prevScenarios
+    };
+    await setDoc(
+      classRef,
+      { ...cleanFirestoreData({ ...classFields, updatedAt: new Date().toISOString() }), lastSettlement: deleteField() },
+      { merge: true }
+    );
+    restored.sort((a, b) => (a.number || 0) - (b.number || 0));
+    return { ok: true, students: restored, classFields };
+  } catch (err) {
+    console.warn('runAtomicUndoSettlement error:', err);
+    return { ok: false, error: '정산 되돌리기 중 오류가 발생했습니다. 인터넷 연결을 확인해 주세요.' };
   }
 }
 
@@ -1835,6 +2047,7 @@ export async function runAtomicFineOrReward(
   summary?: FineRewardResultSummary;
   updatedStudentsMap?: Record<string, Student>;
   transactions?: Transaction[];
+  failedStudentIds?: string[];
   fallbackToLocal?: boolean;
   error?: string;
 }> {
@@ -1867,11 +2080,14 @@ export async function runAtomicFineOrReward(
     let totalNewDebt = 0;
     let totalDebtRepaid = 0;
 
-    // Execute per-student atomic transactions in parallel chunks of 10
+    // Execute per-student atomic transactions in parallel chunks of 10.
+    // allSettled: one student's network failure must not cause the WHOLE batch to be re-applied
+    // (which previously double-charged the students whose transactions had already committed).
+    const failedStudentIds: string[] = [];
     const chunkSize = 10;
     for (let i = 0; i < targetStudentIds.length; i += chunkSize) {
       const chunk = targetStudentIds.slice(i, i + chunkSize);
-      await Promise.all(
+      const settled = await Promise.allSettled(
         chunk.map(async (studentId) => {
           const fallbackSt = fallbackStudents.find(s => s.id === studentId);
           const studentRef = doc(db, 'classes', classCode, 'students', studentId);
@@ -2089,6 +2305,12 @@ export async function runAtomicFineOrReward(
           }
         })
       );
+      settled.forEach((r, idx) => {
+        if (r.status === 'rejected') {
+          failedStudentIds.push(chunk[idx]);
+          console.warn('Fine/reward failed for student', chunk[idx], r.reason);
+        }
+      });
     }
 
     records.sort((a, b) => (a.studentNumber || 0) - (b.studentNumber || 0));
@@ -2108,7 +2330,8 @@ export async function runAtomicFineOrReward(
         records
       },
       updatedStudentsMap,
-      transactions: generatedTxs
+      transactions: generatedTxs,
+      failedStudentIds
     };
   } catch (err: any) {
     if (isQuotaOrNetworkFailure(err)) {
@@ -2196,6 +2419,73 @@ export async function resetScheduledScenarioToPending(classCode: string, scenari
     });
   } catch (err) {
     console.warn('resetScheduledScenarioToPending error:', err);
+  }
+}
+
+/**
+ * Targeted class-document update: writes ONLY the given top-level fields.
+ * Use this instead of syncClassToFirestore(wholeLocalState) so one setting change can never roll back
+ * other fields (round, stock prices, scheduled scenarios...) with a stale local copy.
+ */
+export async function updateClassFieldsInFirestore(
+  classCode: string,
+  fields: Partial<ClassEconomyState>
+): Promise<boolean> {
+  if (!classCode || !fields) return false;
+  const { students: _s, transactions: _t, undoAvailableUntil: _u, ...rest } = fields as any;
+  const payload = cleanFirestoreData({ ...rest, updatedAt: new Date().toISOString() });
+  if (Object.keys(payload).length <= 1) return true;
+  try {
+    await setDoc(doc(db, 'classes', classCode), payload, { merge: true });
+    return true;
+  } catch (err) {
+    checkAndHandleFirestoreError(err);
+    console.warn('updateClassFieldsInFirestore error:', err);
+    return false;
+  }
+}
+
+/**
+ * Atomic coupon status change by a student (request use / cancel request).
+ * Reads the LIVE coupon list so it never overwrites cash/savings/stocks with stale device data.
+ */
+export async function runAtomicStudentCouponRequest(
+  classCode: string,
+  studentId: string,
+  couponId: string,
+  mode: 'request' | 'cancel'
+): Promise<AtomicStudentResult> {
+  if (!classCode || !studentId || !couponId) return { ok: false, error: '쿠폰 정보가 올바르지 않습니다.' };
+  try {
+    const ref = doc(db, 'classes', classCode, 'students', studentId);
+    const committed = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new BusinessRuleError('학생 정보를 찾을 수 없습니다.');
+      const raw = snap.data() as Record<string, any>;
+      const coupons: Coupon[] = Array.isArray(raw.couponsOwned) ? raw.couponsOwned : [];
+      const target = coupons.find(c => c.id === couponId);
+      if (!target) throw new BusinessRuleError('쿠폰을 찾을 수 없습니다.');
+      if (target.teacherConfirmed) throw new BusinessRuleError('이미 사용 완료된 쿠폰입니다.');
+      const now = new Date();
+      const formattedDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const nextCoupons = coupons.map(c => {
+        if (c.id !== couponId) return c;
+        if (mode === 'request') return { ...c, requestedUse: true, requestedAt: formattedDate, used: false };
+        const { requestedAt, ...rest } = c;
+        return { ...rest, requestedUse: false, used: false };
+      });
+      const activity = mode === 'request'
+        ? `쿠폰 사용 신청 (${target.name || '쿠폰'})`
+        : `쿠폰 사용 신청 취소 (${target.name || '쿠폰'})`;
+      tx.update(ref, cleanFirestoreData({ couponsOwned: nextCoupons, recentActivity: activity }) as any);
+      return sanitizeFirestoreStudent({ ...raw, couponsOwned: nextCoupons, recentActivity: activity }, studentId);
+    });
+    return { ok: true, student: committed };
+  } catch (err: any) {
+    if (err instanceof BusinessRuleError) return { ok: false, error: err.message };
+    checkAndHandleFirestoreError(err);
+    console.warn('runAtomicStudentCouponRequest error:', err);
+    return { ok: false, error: '인터넷 연결을 확인한 뒤 다시 시도해 주세요.' };
   }
 }
 

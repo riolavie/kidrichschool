@@ -684,17 +684,17 @@ export const TeacherAdmin: React.FC = () => {
       let nextPrice = st.currentPrice;
       if (type === 'random') {
         const randPct = (Math.floor(Math.random() * 31) - 15) / 100;
-        nextPrice = Math.max(100, Math.round(st.currentPrice * (1 + randPct) / 100) * 100);
+        nextPrice = Math.max(1, Math.round(st.currentPrice * (1 + randPct)));
       } else if (type === 'bull_10') {
         const randPct = (Math.floor(Math.random() * 6) + 5) / 100;
-        nextPrice = Math.max(100, Math.round(st.currentPrice * (1 + randPct) / 100) * 100);
+        nextPrice = Math.max(1, Math.round(st.currentPrice * (1 + randPct)));
       } else if (type === 'bear_10') {
         const randPct = -(Math.floor(Math.random() * 6) + 5) / 100;
-        nextPrice = Math.max(100, Math.round(st.currentPrice * (1 + randPct) / 100) * 100);
+        nextPrice = Math.max(1, Math.round(st.currentPrice * (1 + randPct)));
       } else if (type === 'surge_30') {
-        nextPrice = Math.max(100, Math.round(st.currentPrice * 1.3 / 100) * 100);
+        nextPrice = Math.max(1, Math.round(st.currentPrice * 1.3));
       } else if (type === 'crash_30') {
-        nextPrice = Math.max(100, Math.round(st.currentPrice * 0.7 / 100) * 100);
+        nextPrice = Math.max(1, Math.round(st.currentPrice * 0.7));
       } else if (type === 'reset') {
         nextPrice = st.previousPrice > 0 ? st.previousPrice : st.currentPrice;
       }
@@ -739,7 +739,7 @@ export const TeacherAdmin: React.FC = () => {
 
   const handleAdjustStockPricePct = (stockId: string, pct: number, applyImmediately: boolean = false) => {
     const currentVal = stockPrices[stockId] ?? state.stocks.find(s => s.id === stockId)?.currentPrice ?? 5000;
-    const newPrice = Math.max(100, Math.round(currentVal * (1 + pct / 100) / 100) * 100);
+    const newPrice = Math.max(1, Math.round(currentVal * (1 + pct / 100)));
     setStockPrices(prev => ({ ...prev, [stockId]: newPrice }));
     if (applyImmediately) {
       handleRequestSingleStockPrice(stockId, newPrice);
@@ -2130,8 +2130,8 @@ export const TeacherAdmin: React.FC = () => {
                               <div className="relative">
                                 <input
                                   type="number"
-                                  step="100"
-                                  min="100"
+                                  step="1"
+                                  min="1"
                                   value={price}
                                   onChange={e => setStockPrices(prev => ({ ...prev, [st.id]: Number(e.target.value) }))}
                                   onKeyDown={e => {
@@ -2423,11 +2423,11 @@ export const TeacherAdmin: React.FC = () => {
                             <div className="flex items-center gap-1 shrink-0">
                               <input
                                 type="number"
-                                step="100"
-                                min="100"
+                                step="1"
+                                min="1"
                                 value={targetP}
                                 onChange={e => {
-                                  const val = Math.max(100, Number(e.target.value) || 100);
+                                  const val = Math.max(1, Math.round(Number(e.target.value)) || 1);
                                   setScheduleDraftStockPrices(prev => ({ ...prev, [st.id]: val }));
                                   if (!scheduleDraftDate) applySchedulePresetMinutes(60);
                                   setScheduleDirty(true);
@@ -5216,8 +5216,8 @@ export const TeacherAdmin: React.FC = () => {
                 <input
                   type="number"
                   required
-                  step="100"
-                  min="100"
+                  step="1"
+                  min="1"
                   value={newStockPrice}
                   onChange={e => setNewStockPrice(Number(e.target.value))}
                   className="w-full px-3 py-2 bg-[#faf8f5] border border-[#1a1a1a]/20 rounded-2xs font-mono font-bold text-xs text-[#1a1a1a] focus:border-[#1a1a1a] focus:ring-0"

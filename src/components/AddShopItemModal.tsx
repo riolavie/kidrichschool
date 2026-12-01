@@ -87,8 +87,8 @@ export const AddShopItemModal: React.FC<AddShopItemModalProps> = ({ isOpen, onCl
             <label className="block text-xs font-bold uppercase tracking-wider text-[#1a1a1a]/70 mb-1">가격 (원)</label>
             <input
               type="number"
-              step="500"
-              min="500"
+              step="1"
+              min="1"
               value={price}
               onChange={e => setPrice(Number(e.target.value))}
               required

@@ -113,7 +113,7 @@ export const BulkStudentModal: React.FC<BulkStudentModalProps> = ({ isOpen, onCl
             <input
               type="number"
               min="0"
-              step="1000"
+              step="1"
               value={initialCash}
               onChange={e => setInitialCash(Number(e.target.value))}
               className="w-28 px-2 py-1.5 bg-white border border-[#1a1a1a]/20 rounded-2xs font-mono font-bold text-xs text-right text-[#1a1a1a]"

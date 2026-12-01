@@ -7,7 +7,7 @@ interface RepayDebtModalProps {
 }
 
 export const RepayDebtModal: React.FC<RepayDebtModalProps> = ({ isOpen, onClose }) => {
-  const { currentStudent, repayDebt, state, lastActionError, clearLastActionError } = useClassEconomy();
+  const { currentStudent, repayDebt, state, lastActionError, getLastActionError, clearLastActionError } = useClassEconomy();
 
   const currentDebt = Math.max(0, currentStudent?.debt || 0);
   const currentCash = Math.max(0, currentStudent?.cash || 0);
@@ -69,7 +69,7 @@ export const RepayDebtModal: React.FC<RepayDebtModalProps> = ({ isOpen, onClose 
           onClose();
         }, 1200);
       } else {
-        setError(lastActionError || '부채 상환 처리에 실패했습니다.');
+        setError(getLastActionError() || '부채 상환 처리에 실패했습니다.');
       }
     } finally {
       setIsSubmitting(false);

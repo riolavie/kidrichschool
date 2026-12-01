@@ -50,7 +50,10 @@ import {
   runAtomicTeacherSettlement,
   runAtomicFineOrReward,
   claimScheduledScenarioExecution,
-  resetScheduledScenarioToPending
+  resetScheduledScenarioToPending,
+  runAtomicUndoSettlement,
+  updateClassFieldsInFirestore,
+  runAtomicStudentCouponRequest
 } from '../lib/firebase';
 
 export const MAX_STOCKS = 15;
@@ -68,6 +71,7 @@ interface ClassEconomyContextType {
   initialUrlClassCode: string;
   lastActionError: string | null;
   clearLastActionError: () => void;
+  getLastActionError: () => string | null;
   refreshClassData: () => Promise<boolean>;
   setRole: (role: UserRole) => void;
   setCurrentStudentId: (id: string) => void;
@@ -186,7 +190,7 @@ interface ClassEconomyContextType {
     stockPrices?: Record<string, number>;
     newsMessage?: string;
   }) => Promise<boolean>;
-  restorePreviousState: () => void;
+  restorePreviousState: () => Promise<void>;
   applyFineOrReward: (type: 'fine' | 'reward', amount: number, reason: string, targetStudentIds: string[]) => Promise<FineRewardResultSummary | null>;
   lastFineRewardSummary: FineRewardResultSummary | null;
   setLastFineRewardSummary: (summary: FineRewardResultSummary | null) => void;
@@ -215,6 +219,7 @@ interface ClassEconomyContextType {
 const ClassEconomyContext = createContext<ClassEconomyContextType | undefined>(undefined);
 
 const LOCAL_STORAGE_KEY = 'kidsrich_school_state_v2';
+const NETWORK_ERROR_MSG = '인터넷 연결이 불안정하여 거래가 처리되지 않았습니다. 연결을 확인한 뒤 다시 시도해 주세요. (잔액은 변경되지 않았습니다)';
 
 export function normalizeFullWidthDigits(str: string): string {
   if (!str) return '';
@@ -366,8 +371,14 @@ function mergeStudentKeepingNewerBalance(existing: Student | undefined, incoming
   const existingHistLen = existing.roundHistory?.length || 0;
   const incomingHistLen = incoming.roundHistory?.length || 0;
 
-  // Keep existing financial balances if incoming version is strictly older and doesn't introduce new round history
-  if (incomingVer < existingVer && incomingHistLen <= existingHistLen) {
+  const existingAt = existing.updatedAtMs || 0;
+  const incomingAt = incoming.updatedAtMs || 0;
+
+  // Keep existing financial balances ONLY for a genuinely out-of-order (older) snapshot:
+  // lower version AND not written later AND no new round history.
+  // Previously a device whose cache had a higher version (e.g. after an undo / backup restore /
+  // offline write) ignored every server update forever, so its balance "froze".
+  if (incomingVer < existingVer && incomingAt <= existingAt && incomingHistLen <= existingHistLen) {
     return {
       ...incoming,
       cash: toSafeInt(existing.cash),
@@ -462,7 +473,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     };
   });
 
-  const [previousStateBackup, setPreviousStateBackup] = useState<ClassEconomyState | null>(null);
+  const settlementUndoRef = useRef<{ settlementId: string; previousStudents: Student[] } | null>(null);
   const [role, setRole] = useState<UserRole>(() => {
     const savedRole = (sessionStorage.getItem('kidsrich_auth_role') || localStorage.getItem('kidsrich_auth_role')) as UserRole;
     return savedRole || 'guest';
@@ -496,14 +507,33 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(new Date());
   const [lastFineRewardSummary, setLastFineRewardSummary] = useState<FineRewardResultSummary | null>(null);
-  const [lastActionError, setLastActionError] = useState<string | null>(null);
+  const [lastActionError, setLastActionErrorState] = useState<string | null>(null);
+  // Ref mirror so components can read the error right after `await action()` (state would be a stale closure)
+  const lastActionErrorRef = useRef<string | null>(null);
+  const setLastActionError = (msg: string | null) => {
+    lastActionErrorRef.current = msg;
+    setLastActionErrorState(msg);
+  };
   const clearLastActionError = () => setLastActionError(null);
+  const getLastActionError = () => lastActionErrorRef.current;
 
   const inFlightStudentTxRef = useRef<Set<string>>(new Set());
   const schedulerLockRef = useRef<boolean>(false);
 
   const stateRef = useRef(state);
   stateRef.current = state;
+
+  /** Writes only the listed top-level class fields to Firestore (never the whole local state). */
+  const persistClassFields = (src: ClassEconomyState, keys: (keyof ClassEconomyState)[]) => {
+    if (!src.classCode) return;
+    const fields: Partial<ClassEconomyState> = {};
+    keys.forEach(k => {
+      (fields as any)[k] = (src as any)[k];
+    });
+    updateClassFieldsInFirestore(src.classCode, fields).then(ok => {
+      if (!ok) setLastActionError('설정을 서버에 저장하지 못했습니다. 인터넷 연결을 확인해 주세요.');
+    });
+  };
 
   const refreshClassData = async (forceFullRoster?: boolean): Promise<boolean> => {
     const classCode = stateRef.current.classCode;
@@ -1023,7 +1053,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         teacherName: cleanName,
         teacherEmail: cleanEmail
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['teacherName','teacherEmail']);
       return newState;
     });
 
@@ -1483,9 +1513,21 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
   }, []);
 
-  // LocalStorage Persistence
+  // LocalStorage Persistence (debounced; a full-quota error must never crash the app)
   useEffect(() => {
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+    const handle = setTimeout(() => {
+      try {
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+      } catch (e) {
+        try {
+          // Storage full (usually a very long local ledger): keep the most recent 2,000 records
+          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify({ ...state, transactions: (state.transactions || []).slice(0, 2000) }));
+        } catch (e2) {
+          console.warn('LocalStorage save error:', e2);
+        }
+      }
+    }, 300);
+    return () => clearTimeout(handle);
   }, [state]);
 
   // Firestore Class Settings Subscription (Lightweight 1-document listener)
@@ -1591,16 +1633,26 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     };
   }, [role, state.classCode, currentStudentId]);
 
-  // Plan A: Smart periodic refresh for teacher (every 3 minutes, only when tab is active and visible)
+  // 3. Teacher real-time roster listener.
+  // Replaces the old 3-minute polling: student trades now show on the teacher dashboard within ~1s,
+  // and Firestore only bills reads for the student documents that actually changed.
   useEffect(() => {
     if (role !== 'teacher' || !state.classCode) return;
-    const interval = setInterval(() => {
-      if (typeof document !== 'undefined' && !document.hidden && !isFirestoreQuotaExceeded()) {
-        refreshClassData();
-      }
-    }, 180000); // 3 minutes
-
-    return () => clearInterval(interval);
+    const classCode = state.classCode;
+    const unsub = subscribeToStudents(classCode, (remoteStudents) => {
+      if (!Array.isArray(remoteStudents) || remoteStudents.length === 0) return;
+      setIsCloudConnected(true);
+      setLastSyncedAt(new Date());
+      setState(prev => {
+        if (prev.classCode !== classCode) return prev;
+        const existingMap = new Map<string, Student>(prev.students.map(st => [st.id, st]));
+        const merged = remoteStudents.map(rs => mergeStudentKeepingNewerBalance(existingMap.get(rs.id), rs));
+        const { unique } = deduplicateStudents(merged);
+        unique.sort((x, y) => (x.number || 0) - (y.number || 0));
+        return { ...prev, students: unique };
+      });
+    }, () => setIsCloudConnected(false));
+    return () => unsub();
   }, [role, state.classCode]);
 
   const currentStudent = useMemo(() => {
@@ -1701,38 +1753,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return true;
       }
 
-      if (!res.fallbackToLocal) {
-        setLastActionError(res.error || '입금 처리에 실패했습니다.');
-        return false;
-      }
-
-      // Offline / Quota fallback with strict integer math
-      const liveStudent = stateRef.current.students.find(s => s.id === currentStudent.id) || currentStudent;
-      const liveCash = toSafeInt(liveStudent.cash);
-      if (liveCash < cleanAmt) {
-        setLastActionError(`보유 현금(${liveCash.toLocaleString()}원)이 부족합니다.`);
-        return false;
-      }
-      const updatedStudent: Student = {
-        ...liveStudent,
-        cash: liveCash - cleanAmt,
-        savings: toSafeInt(liveStudent.savings) + cleanAmt,
-        recentActivity: '저축 입금',
-        balanceVersion: (liveStudent.balanceVersion || 0) + 1,
-        updatedAtMs: Date.now()
-      };
-      const tx = logTx(updatedStudent.id, updatedStudent.name, 'deposit', cleanAmt, `저축 계좌 ${cleanAmt.toLocaleString()}원 입금`);
-      syncStudentToFirestore(stateRef.current.classCode, updatedStudent);
-      setState(prev => {
-        const nextStudents = upsertStudentInList(prev.students, updatedStudent);
-        syncStudentAccountCache(prev.classCode, nextStudents, updatedStudent);
-        return {
-          ...prev,
-          students: nextStudents,
-          transactions: [tx, ...prev.transactions]
-        };
-      });
-      return true;
+      // No local fallback: writing a locally-computed balance while offline used to overwrite
+      // newer server data (teacher rewards / interest) once the device reconnected.
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return false;
     } finally {
       inFlightStudentTxRef.current.delete(lockKey);
     }
@@ -1766,37 +1790,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return true;
       }
 
-      if (!res.fallbackToLocal) {
-        setLastActionError(res.error || '출금 처리에 실패했습니다.');
-        return false;
-      }
-
-      const liveStudent = stateRef.current.students.find(s => s.id === currentStudent.id) || currentStudent;
-      const liveSavings = toSafeInt(liveStudent.savings);
-      if (liveSavings < cleanAmt) {
-        setLastActionError(`예금 잔액(${liveSavings.toLocaleString()}원)이 부족합니다.`);
-        return false;
-      }
-      const updatedStudent: Student = {
-        ...liveStudent,
-        cash: toSafeInt(liveStudent.cash) + cleanAmt,
-        savings: liveSavings - cleanAmt,
-        recentActivity: '저축 출금',
-        balanceVersion: (liveStudent.balanceVersion || 0) + 1,
-        updatedAtMs: Date.now()
-      };
-      const tx = logTx(updatedStudent.id, updatedStudent.name, 'withdraw', cleanAmt, `저축 계좌 ${cleanAmt.toLocaleString()}원 출금`);
-      syncStudentToFirestore(stateRef.current.classCode, updatedStudent);
-      setState(prev => {
-        const nextStudents = upsertStudentInList(prev.students, updatedStudent);
-        syncStudentAccountCache(prev.classCode, nextStudents, updatedStudent);
-        return {
-          ...prev,
-          students: nextStudents,
-          transactions: [tx, ...prev.transactions]
-        };
-      });
-      return true;
+      // No local fallback: writing a locally-computed balance while offline used to overwrite
+      // newer server data (teacher rewards / interest) once the device reconnected.
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return false;
     } finally {
       inFlightStudentTxRef.current.delete(lockKey);
     }
@@ -1848,60 +1845,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return true;
       }
 
-      if (!res.fallbackToLocal) {
-        setLastActionError(res.error || '주식 매수 처리에 실패했습니다.');
-        return false;
-      }
-
-      const liveStudent = stateRef.current.students.find(s => s.id === currentStudent.id) || currentStudent;
-      let totalCost: number;
-      let effectiveShares: number;
-      if (customAmount !== undefined && customAmount > 0) {
-        totalCost = toSafeInt(customAmount, 0);
-        if (totalCost <= 0) return false;
-        effectiveShares = calcBuySharesFromAmount(totalCost, stock.currentPrice);
-      } else {
-        if (!Number.isFinite(shares) || shares <= 0) return false;
-        effectiveShares = toSafeShares(shares);
-        totalCost = calcBuyCostFromShares(effectiveShares, stock.currentPrice);
-      }
-      const liveCash = toSafeInt(liveStudent.cash);
-      if (totalCost <= 0 || effectiveShares <= 0) {
-        setLastActionError('매수 금액 또는 수량이 너무 작습니다.');
-        return false;
-      }
-      if (liveCash < totalCost) {
-        setLastActionError(`보유 현금(${liveCash.toLocaleString()}원)이 부족합니다.`);
-        return false;
-      }
-
-      const currentShares = toSafeShares((liveStudent.stockShares || {})[stockId] || 0);
-      const newShares = toSafeShares(currentShares + effectiveShares);
-      if (newShares <= currentShares) {
-        setLastActionError('매수 수량이 너무 작아 체결할 수 없습니다.');
-        return false;
-      }
-      const updatedStudent: Student = {
-        ...liveStudent,
-        cash: liveCash - totalCost,
-        stockShares: sanitizeStockSharesMap({ ...(liveStudent.stockShares || {}), [stockId]: newShares }),
-        recentActivity: `${stock.name} 매수`,
-        balanceVersion: (liveStudent.balanceVersion || 0) + 1,
-        updatedAtMs: Date.now()
-      };
-      const sharesLabel = Number.isInteger(effectiveShares) ? `${effectiveShares}주` : `${parseFloat(effectiveShares.toFixed(6))}주`;
-      const tx = logTx(updatedStudent.id, updatedStudent.name, 'stock_buy', totalCost, `${stock.name} ${sharesLabel} 매수 (${totalCost.toLocaleString()}원)`);
-      syncStudentToFirestore(stateRef.current.classCode, updatedStudent);
-      setState(prev => {
-        const nextStudents = upsertStudentInList(prev.students, updatedStudent);
-        syncStudentAccountCache(prev.classCode, nextStudents, updatedStudent);
-        return {
-          ...prev,
-          students: nextStudents,
-          transactions: [tx, ...prev.transactions]
-        };
-      });
-      return true;
+      // No local fallback: writing a locally-computed balance while offline used to overwrite
+      // newer server data (teacher rewards / interest) once the device reconnected.
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return false;
     } finally {
       inFlightStudentTxRef.current.delete(lockKey);
     }
@@ -1953,67 +1900,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return true;
       }
 
-      if (!res.fallbackToLocal) {
-        setLastActionError(res.error || '주식 매도 처리에 실패했습니다.');
-        return false;
-      }
-
-      const liveStudent = stateRef.current.students.find(s => s.id === currentStudent.id) || currentStudent;
-      const currentShares = toSafeShares((liveStudent.stockShares || {})[stockId] || 0);
-      if (currentShares <= 0) return false;
-
-      let totalReturn: number;
-      let effectiveShares: number;
-      if (customAmount !== undefined && customAmount > 0) {
-        const requestedReturn = toSafeInt(customAmount, 0);
-        if (requestedReturn <= 0) return false;
-        const maxPossibleReturn = calcSellReturnFromShares(currentShares, stock.currentPrice);
-        if (maxPossibleReturn <= 0) {
-          setLastActionError('매도 가능한 주식 평가액이 1원 미만입니다.');
-          return false;
-        }
-        if (requestedReturn >= maxPossibleReturn) {
-          totalReturn = maxPossibleReturn;
-          effectiveShares = currentShares;
-        } else {
-          totalReturn = requestedReturn;
-          effectiveShares = Math.min(currentShares, calcSellSharesFromAmount(totalReturn, stock.currentPrice));
-        }
-      } else {
-        if (!Number.isFinite(shares) || shares <= 0) return false;
-        effectiveShares = Math.min(currentShares, toSafeShares(shares));
-        totalReturn = calcSellReturnFromShares(effectiveShares, stock.currentPrice);
-      }
-      if (totalReturn <= 0 || effectiveShares <= 0) {
-        setLastActionError('매도 금액 또는 수량이 너무 작습니다.');
-        return false;
-      }
-      const remainingShares = toSafeShares(currentShares - effectiveShares);
-      if (remainingShares >= currentShares) {
-        setLastActionError('매도 수량이 정상적으로 차감되지 않아 거래가 취소되었습니다.');
-        return false;
-      }
-      const updatedStudent: Student = {
-        ...liveStudent,
-        cash: toSafeInt(liveStudent.cash) + totalReturn,
-        stockShares: sanitizeStockSharesMap({ ...(liveStudent.stockShares || {}), [stockId]: remainingShares }),
-        recentActivity: `${stock.name} 매도`,
-        balanceVersion: (liveStudent.balanceVersion || 0) + 1,
-        updatedAtMs: Date.now()
-      };
-      const sharesLabel = Number.isInteger(effectiveShares) ? `${effectiveShares}주` : `${parseFloat(effectiveShares.toFixed(6))}주`;
-      const tx = logTx(updatedStudent.id, updatedStudent.name, 'stock_sell', totalReturn, `${stock.name} ${sharesLabel} 매도 (${totalReturn.toLocaleString()}원)`);
-      syncStudentToFirestore(stateRef.current.classCode, updatedStudent);
-      setState(prev => {
-        const nextStudents = upsertStudentInList(prev.students, updatedStudent);
-        syncStudentAccountCache(prev.classCode, nextStudents, updatedStudent);
-        return {
-          ...prev,
-          students: nextStudents,
-          transactions: [tx, ...prev.transactions]
-        };
-      });
-      return true;
+      // No local fallback: writing a locally-computed balance while offline used to overwrite
+      // newer server data (teacher rewards / interest) once the device reconnected.
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return false;
     } finally {
       inFlightStudentTxRef.current.delete(lockKey);
     }
@@ -2055,35 +1945,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return true;
       }
 
-      if (!res.fallbackToLocal) {
-        setLastActionError(res.error || '상점 결제 처리에 실패했습니다.');
-        return false;
-      }
-
-      const liveStudent = stateRef.current.students.find(s => s.id === currentStudent.id) || currentStudent;
-      const liveCash = toSafeInt(liveStudent.cash);
-      if (liveCash < itemPrice) return false;
-
-      const updatedStudent: Student = {
-        ...liveStudent,
-        cash: liveCash - itemPrice,
-        recentActivity: `${item.name} 결제`,
-        couponsOwned: [newCoupon, ...(liveStudent.couponsOwned || [])],
-        balanceVersion: (liveStudent.balanceVersion || 0) + 1,
-        updatedAtMs: Date.now()
-      };
-      const tx = logTx(updatedStudent.id, updatedStudent.name, 'shop_buy', itemPrice, `학급 상점: ${item.name} 결제`);
-      syncStudentToFirestore(stateRef.current.classCode, updatedStudent);
-      setState(prev => {
-        const nextStudents = upsertStudentInList(prev.students, updatedStudent);
-        syncStudentAccountCache(prev.classCode, nextStudents, updatedStudent);
-        return {
-          ...prev,
-          students: nextStudents,
-          transactions: [tx, ...prev.transactions]
-        };
-      });
-      return true;
+      // No local fallback: writing a locally-computed balance while offline used to overwrite
+      // newer server data (teacher rewards / interest) once the device reconnected.
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return false;
     } finally {
       inFlightStudentTxRef.current.delete(lockKey);
     }
@@ -2139,55 +2004,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return true;
       }
 
-      if (!res.fallbackToLocal) {
-        setLastActionError(res.error || '송금 처리에 실패했습니다.');
-        return false;
-      }
-
-      const liveSender = stateRef.current.students.find(s => s.id === currentStudent.id) || currentStudent;
-      const liveCash = toSafeInt(liveSender.cash);
-      if (liveCash < cleanAmt) return false;
-
-      const updatedSender: Student = {
-        ...liveSender,
-        cash: liveCash - cleanAmt,
-        recentActivity: `${targetName}에게 송금`,
-        balanceVersion: (liveSender.balanceVersion || 0) + 1,
-        updatedAtMs: Date.now()
-      };
-      let updatedReceiver: Student | null = null;
-      if (targetStudent) {
-        updatedReceiver = {
-          ...targetStudent,
-          cash: toSafeInt(targetStudent.cash) + cleanAmt,
-          recentActivity: `${liveSender.name}에게 입금수령`,
-          balanceVersion: (targetStudent.balanceVersion || 0) + 1,
-          updatedAtMs: Date.now()
-        };
-        syncStudentToFirestore(stateRef.current.classCode, updatedReceiver);
-      }
-      syncStudentToFirestore(stateRef.current.classCode, updatedSender);
-
-      const tx = logTx(
-        updatedSender.id,
-        updatedSender.name,
-        'transfer',
-        cleanAmt,
-        `${targetName}에게 ${cleanAmt.toLocaleString()}원 송금 (${note || '사유 없음'})`
-      );
-      setState(prev => {
-        let nextStudents = upsertStudentInList(prev.students, updatedSender);
-        if (updatedReceiver) {
-          nextStudents = upsertStudentInList(nextStudents, updatedReceiver);
-        }
-        syncStudentAccountCache(prev.classCode, nextStudents, updatedSender);
-        return {
-          ...prev,
-          students: nextStudents,
-          transactions: [tx, ...prev.transactions]
-        };
-      });
-      return true;
+      // No local fallback: writing a locally-computed balance while offline used to overwrite
+      // newer server data (teacher rewards / interest) once the device reconnected.
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return false;
     } finally {
       inFlightStudentTxRef.current.delete(lockKey);
     }
@@ -2256,74 +2076,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return true;
       }
 
-      if (!res.fallbackToLocal) {
-        setLastActionError(res.error || '리밸런싱 실행에 실패했습니다.');
-        return false;
-      }
-
-      const liveStudent = stateRef.current.students.find(s => s.id === currentStudent.id) || currentStudent;
-      const currentSharesMap = liveStudent.stockShares || {};
-      const stocksList = stateRef.current.stocks || [];
-      const currentTotalStock = toSafeInt(
-        stocksList.reduce((sum, st) => sum + toSafeShares(currentSharesMap[st.id] || 0) * (st.currentPrice || 0), 0)
-      );
-      const totalAssets = toSafeInt(liveStudent.cash) + toSafeInt(liveStudent.savings) + currentTotalStock;
-      if (totalAssets <= 0) return false;
-
-      const targetSavingsAmt = toSafeInt(totalAssets * (targetSavingsPct / 100));
-      const targetStockVal = toSafeInt(totalAssets * (targetStockPct / 100));
-      const newShares: Record<string, number> = {};
-
-      if (targetStockVal > 0 && stocksList.length > 0) {
-        if (currentTotalStock > 0) {
-          stocksList.forEach(st => {
-            const currentVal = toSafeShares(currentSharesMap[st.id] || 0) * (st.currentPrice || 0);
-            const ratio = currentVal / currentTotalStock;
-            const targetValForStock = targetStockVal * ratio;
-            newShares[st.id] = Math.floor(targetValForStock / Math.max(1, st.currentPrice || 1));
-          });
-        } else {
-          const perStockVal = targetStockVal / stocksList.length;
-          stocksList.forEach(st => {
-            newShares[st.id] = Math.floor(perStockVal / Math.max(1, st.currentPrice || 1));
-          });
-        }
-      }
-
-      const cleanedShares = sanitizeStockSharesMap(newShares);
-      const actualStockVal = toSafeInt(
-        stocksList.reduce((sum, st) => sum + (cleanedShares[st.id] || 0) * (st.currentPrice || 0), 0)
-      );
-      const actualSavingsAmt = Math.min(Math.max(0, totalAssets - actualStockVal), targetSavingsAmt);
-      const actualCashAmt = Math.max(0, totalAssets - actualStockVal - actualSavingsAmt);
-
-      const updatedStudent: Student = {
-        ...liveStudent,
-        cash: toSafeInt(actualCashAmt),
-        savings: toSafeInt(actualSavingsAmt),
-        stockShares: cleanedShares,
-        recentActivity: `자산 비중 리밸런싱 (${targetCashPct}% / ${targetSavingsPct}% / ${targetStockPct}%)`,
-        balanceVersion: (liveStudent.balanceVersion || 0) + 1,
-        updatedAtMs: Date.now()
-      };
-      const tx = logTx(
-        updatedStudent.id,
-        updatedStudent.name,
-        'transfer',
-        totalAssets,
-        `자산 비중 리밸런싱 완료 (현금: ${actualCashAmt.toLocaleString()}원, 저축: ${actualSavingsAmt.toLocaleString()}원, 주식: ${actualStockVal.toLocaleString()}원)`
-      );
-      syncStudentToFirestore(stateRef.current.classCode, updatedStudent);
-      setState(prev => {
-        const nextStudents = upsertStudentInList(prev.students, updatedStudent);
-        syncStudentAccountCache(prev.classCode, nextStudents, updatedStudent);
-        return {
-          ...prev,
-          students: nextStudents,
-          transactions: [tx, ...prev.transactions]
-        };
-      });
-      return true;
+      // No local fallback: writing a locally-computed balance while offline used to overwrite
+      // newer server data (teacher rewards / interest) once the device reconnected.
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return false;
     } finally {
       inFlightStudentTxRef.current.delete(lockKey);
     }
@@ -2364,45 +2120,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return true;
       }
 
-      if (!res.fallbackToLocal) {
-        setLastActionError(res.error || '부채 상환 처리에 실패했습니다.');
-        return false;
-      }
-
-      const liveStudent = stateRef.current.students.find(s => s.id === currentStudent.id) || currentStudent;
-      const debt = toSafeInt(liveStudent.debt);
-      const cash = toSafeInt(liveStudent.cash);
-      if (debt <= 0 || cash <= 0) return false;
-      const cleanAmt = Math.min(cash, Math.min(debt, reqAmt));
-      if (cleanAmt <= 0) return false;
-
-      const updatedStudent: Student = {
-        ...liveStudent,
-        cash: cash - cleanAmt,
-        debt: debt - cleanAmt,
-        recentActivity: `부채 상환 (-${cleanAmt.toLocaleString()}원)`,
-        balanceVersion: (liveStudent.balanceVersion || 0) + 1,
-        updatedAtMs: Date.now()
-      };
-      const leftDebt = debt - cleanAmt;
-      const tx = logTx(
-        updatedStudent.id,
-        updatedStudent.name,
-        'transfer',
-        cleanAmt,
-        `학급 부채(빚) ${cleanAmt.toLocaleString()}원 상환 완료${leftDebt > 0 ? ` (잔여 빚: ${leftDebt.toLocaleString()}원)` : ' (전액 완제)'}`
-      );
-      syncStudentToFirestore(stateRef.current.classCode, updatedStudent);
-      setState(prev => {
-        const nextStudents = upsertStudentInList(prev.students, updatedStudent);
-        syncStudentAccountCache(prev.classCode, nextStudents, updatedStudent);
-        return {
-          ...prev,
-          students: nextStudents,
-          transactions: [tx, ...prev.transactions]
-        };
-      });
-      return true;
+      // No local fallback: writing a locally-computed balance while offline used to overwrite
+      // newer server data (teacher rewards / interest) once the device reconnected.
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return false;
     } finally {
       inFlightStudentTxRef.current.delete(lockKey);
     }
@@ -2436,99 +2157,56 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return true;
       }
 
-      if (!res.fallbackToLocal) {
-        return false;
-      }
-
-      const debt = toSafeInt(student.debt);
-      if (debt <= 0) return false;
-      const cleanAmt = amount !== undefined && amount > 0 ? Math.min(debt, toSafeInt(amount)) : debt;
-      if (cleanAmt <= 0) return false;
-
-      const updatedStudent: Student = {
-        ...student,
-        debt: debt - cleanAmt,
-        recentActivity: `부채 ${cleanAmt.toLocaleString()}원 탕감`,
-        balanceVersion: (student.balanceVersion || 0) + 1,
-        updatedAtMs: Date.now()
-      };
-      const tx = logTx(
-        student.id,
-        student.name,
-        'reward',
-        cleanAmt,
-        `선생님께서 학급 부채(빚) ${cleanAmt.toLocaleString()}원을 탕감(면제)해 주셨습니다.${debt - cleanAmt > 0 ? ` (잔여 빚: ${(debt - cleanAmt).toLocaleString()}원)` : ' (전액 탕감)'}`
-      );
-      syncStudentProfileFromTeacher(stateRef.current.classCode, updatedStudent);
-      setState(prev => ({
-        ...prev,
-        students: prev.students.map(s => s.id === studentId ? updatedStudent : s),
-        transactions: [tx, ...prev.transactions]
-      }));
-      return true;
+      // No local fallback: writing a locally-computed balance while offline used to overwrite
+      // newer server data (teacher rewards / interest) once the device reconnected.
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return false;
     } finally {
       inFlightStudentTxRef.current.delete(lockKey);
     }
   };
 
-  const useCoupon = (couponId: string) => {
+  const useCoupon = async (couponId: string) => {
     if (!currentStudent) return;
-    const now = new Date();
-    const formattedDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-    const targetCoupon = (currentStudent.couponsOwned || []).find(c => c.id === couponId);
-
-    const updatedStudent: Student = {
-      ...currentStudent,
-      couponsOwned: (currentStudent.couponsOwned || []).map(c => 
-        c.id === couponId
-          ? {
-              ...c,
-              requestedUse: true,
-              requestedAt: formattedDate,
-              used: false
-            }
-          : c
-      ),
-      recentActivity: `쿠폰 사용 신청 (${targetCoupon?.name || '쿠폰'})`
-    };
-    syncStudentToFirestore(state.classCode, updatedStudent);
+    const studentId = currentStudent.id;
+    setLastActionError(null);
+    // Atomic coupon-only update: never rewrites cash/savings/stocks from this device's cached copy
+    const res = await runAtomicStudentCouponRequest(stateRef.current.classCode, studentId, couponId, 'request');
+    if (!res.ok || !res.student) {
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return;
+    }
+    const committed = res.student;
     setState(prev => {
-      const nextStudents = upsertStudentInList(prev.students, updatedStudent);
-      syncStudentAccountCache(prev.classCode, nextStudents, updatedStudent);
-      return {
-        ...prev,
-        students: nextStudents
-      };
+      const existing = prev.students.find(st => st.id === studentId);
+      const merged: Student = existing
+        ? { ...existing, couponsOwned: committed.couponsOwned, recentActivity: committed.recentActivity }
+        : committed;
+      const nextStudents = upsertStudentInList(prev.students, merged);
+      syncStudentAccountCache(prev.classCode, nextStudents, merged);
+      return { ...prev, students: nextStudents };
     });
   };
 
-  const cancelCouponRequest = (couponId: string) => {
+  const cancelCouponRequest = async (couponId: string) => {
     if (!currentStudent) return;
-    const targetCoupon = (currentStudent.couponsOwned || []).find(c => c.id === couponId);
-    if (targetCoupon?.used && targetCoupon?.teacherConfirmed) return;
-
-    const updatedStudent: Student = {
-      ...currentStudent,
-      couponsOwned: (currentStudent.couponsOwned || []).map(c => 
-        c.id === couponId
-          ? {
-              ...c,
-              requestedUse: false,
-              requestedAt: undefined,
-              used: false
-            }
-          : c
-      ),
-      recentActivity: `쿠폰 사용 신청 취소 (${targetCoupon?.name || '쿠폰'})`
-    };
-    syncStudentToFirestore(state.classCode, updatedStudent);
+    const studentId = currentStudent.id;
+    setLastActionError(null);
+    // Atomic coupon-only update: never rewrites cash/savings/stocks from this device's cached copy
+    const res = await runAtomicStudentCouponRequest(stateRef.current.classCode, studentId, couponId, 'cancel');
+    if (!res.ok || !res.student) {
+      setLastActionError(res.error || NETWORK_ERROR_MSG);
+      return;
+    }
+    const committed = res.student;
     setState(prev => {
-      const nextStudents = upsertStudentInList(prev.students, updatedStudent);
-      syncStudentAccountCache(prev.classCode, nextStudents, updatedStudent);
-      return {
-        ...prev,
-        students: nextStudents
-      };
+      const existing = prev.students.find(st => st.id === studentId);
+      const merged: Student = existing
+        ? { ...existing, couponsOwned: committed.couponsOwned, recentActivity: committed.recentActivity }
+        : committed;
+      const nextStudents = upsertStudentInList(prev.students, merged);
+      syncStudentAccountCache(prev.classCode, nextStudents, merged);
+      return { ...prev, students: nextStudents };
     });
   };
 
@@ -2581,7 +2259,6 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         students: updatedStudents
       };
-      syncClassToFirestore(newState);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {
@@ -2655,7 +2332,6 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         students: updatedStudents
       };
-      syncClassToFirestore(newState);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {
@@ -2730,7 +2406,12 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         localStorage.setItem('kidsrich_teachers', JSON.stringify(localTeachers));
       }
 
-      syncClassToFirestore(newState);
+      if (newState.classCode !== prev.classCode) {
+        // New class code = brand-new class document, so the full settings must be written once
+        syncClassToFirestore(newState);
+      } else {
+        persistClassFields(newState, ['className', 'teacherName', 'teacherEmail', 'currencyUnit', 'totalRounds', 'currentRound', 'language', 'isLeaderboardPublic']);
+      }
       return newState;
     });
   };
@@ -2738,7 +2419,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const toggleTradingFreeze = () => {
     setState(prev => {
       const newState = { ...prev, isTradingFrozen: !prev.isTradingFrozen };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['isTradingFrozen']);
       return newState;
     });
   };
@@ -2752,7 +2433,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       } catch (e) {
         console.warn('LocalStorage save error:', e);
       }
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['isLeaderboardPublic']);
       return newState;
     });
   };
@@ -2765,7 +2446,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       } catch (e) {
         console.warn('LocalStorage save error:', e);
       }
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['isLeaderboardPublic']);
       return newState;
     });
   };
@@ -2776,7 +2457,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         depositInterestRate: depositRate
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['depositInterestRate']);
       return newState;
     });
   };
@@ -2802,7 +2483,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         stocks: updatedStocks
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['stocks']);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {
@@ -2827,7 +2508,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         stocks: [...prev.stocks, newStock]
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['stocks']);
       return newState;
     });
     return true;
@@ -2840,7 +2521,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         stocks: prev.stocks.filter(st => st.id !== stockId)
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['stocks']);
       return newState;
     });
     return true;
@@ -2879,7 +2560,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         stocks: updatedStocks
       };
 
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['depositInterestRate','newsMessage','stocks']);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {
@@ -2916,7 +2597,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         newsMessage: headline,
         newsArticles: updatedArticles
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['newsMessage','newsArticles']);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {
@@ -2955,7 +2636,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         newsMessage: headline,
         newsArticles: updatedArticles
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['newsMessage','newsArticles']);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {
@@ -2973,7 +2654,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         newsArticles: updatedArticles
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['newsArticles']);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {
@@ -2991,7 +2672,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         newsArticles: updatedArticles
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['newsArticles']);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {
@@ -3004,7 +2685,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const setRound = (round: number) => {
     setState(prev => {
       const newState = { ...prev, currentRound: Math.max(1, Math.min(prev.totalRounds, round)) };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['currentRound']);
       return newState;
     });
   };
@@ -3018,7 +2699,6 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     executeSettlement?: boolean;
   }): Promise<boolean> => {
     const currentSnapshot = stateRef.current;
-    setPreviousStateBackup(currentSnapshot);
     const undoDeadline = Date.now() + 5 * 60 * 1000;
 
     // 1. Run server-authoritative settlement (fetches LIVE Firestore balances & stock prices first)
@@ -3029,6 +2709,12 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     );
 
     if (atomicRes.ok && atomicRes.students && atomicRes.stocks) {
+      if (atomicRes.settlementId) {
+        settlementUndoRef.current = {
+          settlementId: atomicRes.settlementId,
+          previousStudents: atomicRes.previousStudents || []
+        };
+      }
       setState(prev => {
         const newState: ClassEconomyState = {
           ...prev,
@@ -3050,151 +2736,29 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       return true;
     }
 
-    if (!atomicRes.fallbackToLocal) {
-      setLastActionError(atomicRes.error || '라운드 정산 중 오류가 발생했습니다.');
-      return false;
-    }
-
-    // 2. Offline / Quota fallback using strict integer math
-    setState(prev => {
-      const nextRound = scenarioOptions?.targetRoundOverride !== undefined
-        ? Math.min(prev.totalRounds, Math.max(1, scenarioOptions.targetRoundOverride))
-        : Math.min(prev.totalRounds, prev.currentRound + 1);
-      const effectiveDepositRate = scenarioOptions?.depositRate !== undefined ? scenarioOptions.depositRate : prev.depositInterestRate;
-      const shouldSettle = scenarioOptions?.executeSettlement !== false;
-
-      let updatedStocks = prev.stocks;
-      if (scenarioOptions?.stockPrices && Object.keys(scenarioOptions.stockPrices).length > 0) {
-        updatedStocks = prev.stocks.map(st => {
-          const newPrice = scenarioOptions.stockPrices![st.id];
-          if (newPrice !== undefined && !isNaN(newPrice) && newPrice > 0) {
-            const cleanPrice = toSafeInt(newPrice, st.currentPrice);
-            const prevPrice = toSafeInt(st.currentPrice, cleanPrice);
-            const changeRate = prevPrice > 0 ? parseFloat((((cleanPrice - prevPrice) / prevPrice) * 100).toFixed(1)) : 0;
-            return {
-              ...st,
-              previousPrice: prevPrice,
-              currentPrice: cleanPrice,
-              changeRate
-            };
-          }
-          return st;
-        });
-      }
-
-      const effectiveNews = scenarioOptions?.newsMessage && scenarioOptions.newsMessage.trim()
-        ? (scenarioOptions.newsMessage.trim().startsWith('📢') || scenarioOptions.newsMessage.trim().startsWith('🚨')
-            ? scenarioOptions.newsMessage.trim()
-            : `📢 ${scenarioOptions.newsMessage.trim()}`)
-        : prev.newsMessage;
-
-      const newTransactions: Transaction[] = [];
-      const nowIso = new Date().toISOString();
-      const nowMs = Date.now();
-
-      const updatedStudents = prev.students.map(student => {
-        const liveCash = toSafeInt(student.cash);
-        const liveSavings = toSafeInt(student.savings);
-        const liveDebt = toSafeInt(student.debt);
-        const liveShares = sanitizeStockSharesMap(student.stockShares);
-
-        const earnedInterest = shouldSettle ? toSafeInt(liveSavings * (effectiveDepositRate / 100)) : 0;
-        const newSavings = liveSavings + earnedInterest;
-        const stockVal = toSafeInt(updatedStocks.reduce((sum, st) => sum + (liveShares[st.id] || 0) * (st.currentPrice || 0), 0));
-        const totalAssets = Math.round(liveCash + newSavings + stockVal - liveDebt);
-
-        const prevSnapshots = Array.isArray(student.roundHistory) ? [...student.roundHistory] : [];
-        const prevSnap = prevSnapshots.find(s => s.round === prev.currentRound - 1);
-        const prevTotal = prevSnap ? prevSnap.totalAssets : (liveCash + liveSavings);
-        const changeAmount = totalAssets - prevTotal;
-        const changeRate = prevTotal > 0 ? parseFloat(((changeAmount / prevTotal) * 100).toFixed(1)) : 0;
-
-        const newSnapshot: StudentRoundSnapshot = {
-          round: prev.currentRound,
-          cash: liveCash,
-          savings: newSavings,
-          stockValue: stockVal,
-          debt: liveDebt,
-          totalAssets,
-          changeAmount,
-          changeRate,
-          timestamp: nowIso.replace('T', ' ').substring(0, 16),
-          notes: shouldSettle
-            ? (earnedInterest > 0 ? `이자 +${earnedInterest.toLocaleString()}${prev.currencyUnit || '원'} 지급` : '정산 완료')
-            : `Round ${nextRound} 예약 시나리오 전환`
-        };
-
-        const filteredHistory = prevSnapshots.filter(s => s.round !== prev.currentRound);
-        const updatedRoundHistory = [...filteredHistory, newSnapshot].sort((a, b) => a.round - b.round);
-
-        if (earnedInterest > 0) {
-          newTransactions.push({
-            id: `tx-interest-${nowMs}-${student.id}`,
-            studentId: student.id,
-            studentName: student.name,
-            type: 'deposit',
-            amount: earnedInterest,
-            round: prev.currentRound,
-            description: `Round ${prev.currentRound} 예금 이자 지급 (+${effectiveDepositRate.toFixed(1)}%)`,
-            timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })
-          });
-        }
-
-        return {
-          ...student,
-          cash: liveCash,
-          savings: newSavings,
-          debt: liveDebt,
-          stockShares: liveShares,
-          roundHistory: updatedRoundHistory,
-          recentActivity: earnedInterest > 0
-            ? `Round ${prev.currentRound} 예금 이자 +${earnedInterest.toLocaleString()}${prev.currencyUnit || '원'}`
-            : `Round ${nextRound} 시작 (자산 변동 갱신)`,
-          balanceVersion: (student.balanceVersion || 0) + 1,
-          updatedAtMs: nowMs
-        };
-      });
-
-      const updatedScenarios = scenarioOptions?.markScenarioIdExecuted
-        ? (prev.scheduledScenarios || []).map(sc =>
-            sc.id === scenarioOptions.markScenarioIdExecuted
-              ? { ...sc, status: 'executed' as const, executedAt: nowIso, updatedAt: nowIso }
-              : sc
-          )
-        : prev.scheduledScenarios;
-
-      syncMultipleStudentProfilesFromTeacher(prev.classCode, updatedStudents);
-
-      const newState: ClassEconomyState = {
-        ...prev,
-        currentRound: nextRound,
-        depositInterestRate: effectiveDepositRate,
-        newsMessage: effectiveNews,
-        stocks: updatedStocks,
-        students: updatedStudents,
-        scheduledScenarios: updatedScenarios,
-        transactions: [...newTransactions, ...prev.transactions],
-        undoAvailableUntil: undoDeadline
-      };
-
-      syncClassToFirestore(newState);
-      try {
-        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
-      } catch (e) {}
-      return newState;
-    });
-    return true;
+    setLastActionError(atomicRes.error || '라운드 정산 중 오류가 발생했습니다.');
+    return false;
   };
 
-  const restorePreviousState = () => {
-    if (previousStateBackup) {
-      syncClassToFirestore(previousStateBackup);
-      if (previousStateBackup.classCode && previousStateBackup.students?.length > 0) {
-        syncMultipleStudentProfilesFromTeacher(previousStateBackup.classCode, previousStateBackup.students);
-      }
-      setState(previousStateBackup);
-      setPreviousStateBackup(null);
+  const restorePreviousState = async () => {
+    const undo = settlementUndoRef.current;
+    const classCode = stateRef.current.classCode;
+    if (!classCode) return;
+    // Undo only reverses what the settlement itself did (interest + round snapshot), against LIVE
+    // balances, so student trades made after the settlement are kept.
+    const res = await runAtomicUndoSettlement(classCode, undo?.settlementId || '', undo?.previousStudents || []);
+    if (!res.ok) {
+      setLastActionError(res.error || '정산 되돌리기에 실패했습니다.');
+      return;
     }
+    settlementUndoRef.current = null;
+    const restoredMap = new Map((res.students || []).map(st => [st.id, st]));
+    setState(prev => ({
+      ...prev,
+      ...(res.classFields || {}),
+      students: prev.students.map(st => restoredMap.get(st.id) || st),
+      undoAvailableUntil: null
+    }));
   };
 
   const applyFineOrReward = async (
@@ -3237,237 +2801,17 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return newState;
       });
       setLastFineRewardSummary(atomicRes.summary);
+      if (atomicRes.failedStudentIds && atomicRes.failedStudentIds.length > 0) {
+        const names = atomicRes.failedStudentIds
+          .map(id => curState.students.find(st => st.id === id)?.name || id)
+          .join(', ');
+        setLastActionError(`네트워크 문제로 ${atomicRes.failedStudentIds.length}명(${names})에게는 적용되지 않았습니다. 해당 학생만 선택해 다시 적용해 주세요.`);
+      }
       return atomicRes.summary;
     }
 
-    if (!atomicRes.fallbackToLocal) {
-      setLastActionError(atomicRes.error || '상벌금 적용 중 오류가 발생했습니다.');
-      return null;
-    }
-
-    // 2. Offline / Quota fallback with strict integer math
-    let calculatedSummary: FineRewardResultSummary | null = null;
-    setState(prev => {
-      const generatedTxs: Transaction[] = [];
-      const updatedTargets: Student[] = [];
-      const records: StudentFineRewardRecord[] = [];
-      const currencyUnit = prev.currencyUnit || '원';
-
-      let totalCashDeducted = 0;
-      let totalSavingsDeducted = 0;
-      let totalStockLiquidated = 0;
-      let totalNewDebt = 0;
-      let totalDebtRepaid = 0;
-
-      const updatedStudents = prev.students.map(s => {
-        if (!targetStudentIds.includes(s.id)) return s;
-
-        const liveCash = toSafeInt(s.cash);
-        const liveSavings = toSafeInt(s.savings);
-        const liveDebt = toSafeInt(s.debt);
-        const liveShares = sanitizeStockSharesMap(s.stockShares);
-
-        if (type === 'reward') {
-          let debtRepaid = 0;
-          let cashAdded = roundAmount;
-
-          if (liveDebt > 0) {
-            debtRepaid = Math.min(liveDebt, roundAmount);
-            cashAdded = roundAmount - debtRepaid;
-          }
-
-          const newDebt = liveDebt - debtRepaid;
-          const newCash = liveCash + cashAdded;
-          totalDebtRepaid += debtRepaid;
-
-          let desc = `[상금] ${effectiveReason} (+${roundAmount.toLocaleString()}${currencyUnit})`;
-          let activity = `상금 +${roundAmount.toLocaleString()}${currencyUnit}`;
-
-          if (debtRepaid > 0) {
-            if (cashAdded > 0) {
-              desc = `[상금] ${effectiveReason} (+${roundAmount.toLocaleString()}${currencyUnit}: 부채 상환 ${debtRepaid.toLocaleString()}${currencyUnit}, 잔여 현금 +${cashAdded.toLocaleString()}${currencyUnit})`;
-              activity = `상금 지급 (부채 -${debtRepaid.toLocaleString()}${currencyUnit}, 현금 +${cashAdded.toLocaleString()}${currencyUnit})`;
-            } else {
-              desc = `[상금] ${effectiveReason} (+${roundAmount.toLocaleString()}${currencyUnit}: 전액 부채 상환, 남은 빚 ${newDebt.toLocaleString()}${currencyUnit})`;
-              activity = `상금 전액 부채 상환 (-${debtRepaid.toLocaleString()}${currencyUnit})`;
-            }
-          }
-
-          const updated: Student = {
-            ...s,
-            cash: newCash,
-            debt: newDebt,
-            recentActivity: activity,
-            balanceVersion: (s.balanceVersion || 0) + 1,
-            updatedAtMs: Date.now()
-          };
-          updatedTargets.push(updated);
-          generatedTxs.push(logTx(s.id, s.name, 'reward', roundAmount, desc));
-          records.push({
-            studentId: s.id,
-            studentName: s.name,
-            studentNumber: s.number,
-            type: 'reward',
-            amount: roundAmount,
-            cashDeducted: 0,
-            savingsDeducted: 0,
-            stockLiquidatedAmt: 0,
-            liquidatedStocks: [],
-            newDebtIncurred: 0,
-            debtRepaid,
-            finalDebt: newDebt,
-            finalCash: newCash,
-            finalSavings: liveSavings
-          });
-          return updated;
-        }
-
-        let remainingFine = roundAmount;
-        let cashDeducted = 0;
-        let savingsDeducted = 0;
-        let stockLiquidatedAmt = 0;
-        let newDebtIncurred = 0;
-        const liquidatedStocks: LiquidatedStockItem[] = [];
-
-        if (liveCash >= remainingFine) {
-          cashDeducted = remainingFine;
-          remainingFine = 0;
-        } else {
-          cashDeducted = liveCash;
-          remainingFine -= liveCash;
-        }
-        const updatedCash = liveCash - cashDeducted;
-        totalCashDeducted += cashDeducted;
-
-        if (remainingFine > 0) {
-          if (liveSavings >= remainingFine) {
-            savingsDeducted = remainingFine;
-            remainingFine = 0;
-          } else {
-            savingsDeducted = liveSavings;
-            remainingFine -= liveSavings;
-          }
-        }
-        const updatedSavings = liveSavings - savingsDeducted;
-        totalSavingsDeducted += savingsDeducted;
-
-        const updatedShares: Record<string, number> = { ...liveShares };
-        if (remainingFine > 0 && prev.stocks && prev.stocks.length > 0) {
-          for (const st of prev.stocks) {
-            if (remainingFine <= 0) break;
-            const sharesHeld = toSafeShares(updatedShares[st.id] || 0);
-            const price = st.currentPrice || 0;
-            if (sharesHeld > 0 && price > 0) {
-              const holdingVal = calcSellReturnFromShares(sharesHeld, price);
-              if (holdingVal <= 0) continue;
-              if (holdingVal <= remainingFine) {
-                stockLiquidatedAmt += holdingVal;
-                remainingFine -= holdingVal;
-                updatedShares[st.id] = 0;
-                liquidatedStocks.push({ stockId: st.id, stockName: st.name, shares: sharesHeld, amount: holdingVal });
-              } else {
-                const soldVal = remainingFine;
-                const actualSold = Math.min(sharesHeld, calcSellSharesFromAmount(soldVal, price));
-                stockLiquidatedAmt += soldVal;
-                remainingFine = 0;
-                updatedShares[st.id] = toSafeShares(sharesHeld - actualSold);
-                liquidatedStocks.push({ stockId: st.id, stockName: st.name, shares: actualSold, amount: soldVal });
-              }
-            }
-          }
-        }
-        totalStockLiquidated += stockLiquidatedAmt;
-
-        if (remainingFine > 0) {
-          newDebtIncurred = remainingFine;
-          remainingFine = 0;
-        }
-        totalNewDebt += newDebtIncurred;
-
-        const finalDebt = liveDebt + newDebtIncurred;
-
-        const breakdownParts: string[] = [];
-        if (cashDeducted > 0) breakdownParts.push(`현금 -${cashDeducted.toLocaleString()}${currencyUnit}`);
-        if (savingsDeducted > 0) breakdownParts.push(`저축 자동인출 -${savingsDeducted.toLocaleString()}${currencyUnit}`);
-        if (stockLiquidatedAmt > 0) {
-          const stockNamesDetail = liquidatedStocks
-            .map(d => `${d.stockName} ${Number.isInteger(d.shares) ? `${d.shares}주` : `${parseFloat(d.shares.toFixed(4))}주`}`)
-            .join(', ');
-          breakdownParts.push(`주식 자동매각 -${stockLiquidatedAmt.toLocaleString()}${currencyUnit}(${stockNamesDetail})`);
-        }
-        if (newDebtIncurred > 0) breakdownParts.push(`부채(빚) +${newDebtIncurred.toLocaleString()}${currencyUnit} 발생`);
-
-        const breakdownStr = breakdownParts.length > 0 ? ` (${breakdownParts.join(', ')})` : '';
-        const txDesc = `[벌금] ${effectiveReason} (-${roundAmount.toLocaleString()}${currencyUnit})${breakdownStr}`;
-
-        let activityStr = `벌금 -${roundAmount.toLocaleString()}${currencyUnit}`;
-        if (newDebtIncurred > 0) {
-          activityStr = `벌금 부과 (부채 +${newDebtIncurred.toLocaleString()}${currencyUnit} 발생)`;
-        } else if (stockLiquidatedAmt > 0) {
-          activityStr = `벌금 부과 (주식 ${stockLiquidatedAmt.toLocaleString()}${currencyUnit} 자동매각)`;
-        } else if (savingsDeducted > 0) {
-          activityStr = `벌금 부과 (저축 ${savingsDeducted.toLocaleString()}${currencyUnit} 인출)`;
-        }
-
-        const updated: Student = {
-          ...s,
-          cash: updatedCash,
-          savings: updatedSavings,
-          stockShares: sanitizeStockSharesMap(updatedShares),
-          debt: finalDebt,
-          recentActivity: activityStr,
-          balanceVersion: (s.balanceVersion || 0) + 1,
-          updatedAtMs: Date.now()
-        };
-        updatedTargets.push(updated);
-        generatedTxs.push(logTx(s.id, s.name, 'fine', roundAmount, txDesc));
-        records.push({
-          studentId: s.id,
-          studentName: s.name,
-          studentNumber: s.number,
-          type: 'fine',
-          amount: roundAmount,
-          cashDeducted,
-          savingsDeducted,
-          stockLiquidatedAmt,
-          liquidatedStocks,
-          newDebtIncurred,
-          debtRepaid: 0,
-          finalDebt,
-          finalCash: updatedCash,
-          finalSavings: updatedSavings
-        });
-        return updated;
-      });
-
-      syncMultipleStudentProfilesFromTeacher(prev.classCode, updatedTargets);
-
-      calculatedSummary = {
-        type,
-        amount: roundAmount,
-        reason: effectiveReason,
-        targetCount: targetStudentIds.length,
-        totalCashDeducted,
-        totalSavingsDeducted,
-        totalStockLiquidated,
-        totalNewDebt,
-        totalDebtRepaid,
-        records
-      };
-
-      const newState = {
-        ...prev,
-        students: updatedStudents,
-        transactions: [...generatedTxs, ...prev.transactions]
-      };
-      syncClassToFirestore(newState);
-      return newState;
-    });
-
-    if (calculatedSummary) {
-      setLastFineRewardSummary(calculatedSummary);
-    }
-    return calculatedSummary;
+    setLastActionError(atomicRes.error || NETWORK_ERROR_MSG);
+    return null;
   };
 
   const approvePinReset = (studentId: string, customPin: string = '0000') => {
@@ -3723,7 +3067,10 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
   };
 
   const addStudent = (name: string, username?: string, pin?: string, initialCash: number = 30000) => {
-    setState(prev => {
+    // Build new students OUTSIDE the state updater: React StrictMode runs updaters twice, which
+    // previously created duplicate student documents (different Date.now() ids) in Firestore.
+    const prev = stateRef.current;
+    {
       const maxNum = prev.students.reduce((max, s) => Math.max(max, Number(s.number) || 0), 0);
       const nextNum = maxNum + 1;
       const id = `student_${Date.now()}_${nextNum}`;
@@ -3733,7 +3080,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         name: name.trim(),
         username: username?.trim() || `student_${String(nextNum).padStart(2, '0')}`,
         pin: pin?.trim() || '1234',
-        cash: initialCash >= 0 ? initialCash : 30000,
+        cash: initialCash >= 0 ? toSafeInt(initialCash, 30000) : 30000,
         savings: 0,
         debt: 0,
         stockShares: {},
@@ -3744,17 +3091,19 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         couponsOwned: []
       };
       syncStudentToFirestore(prev.classCode, newStudent);
-      const { unique } = deduplicateStudents([...prev.students, newStudent]);
-      return {
-        ...prev,
-        students: unique
-      };
-    });
+      setState(cur => ({
+        ...cur,
+        students: deduplicateStudents([...cur.students, newStudent]).unique
+      }));
+    }
   };
 
   const addBulkStudents = (names: string[], initialCash: number = 30000) => {
     if (!names || names.length === 0) return;
-    setState(prev => {
+    // Build new students OUTSIDE the state updater: React StrictMode runs updaters twice, which
+    // previously created duplicate student documents (different Date.now() ids) in Firestore.
+    const prev = stateRef.current;
+    {
       let maxNum = prev.students.reduce((max, s) => Math.max(max, Number(s.number) || 0), 0);
       const newStudentsList: Student[] = [];
 
@@ -3770,7 +3119,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
           name: cleanName,
           username: `student_${numStr}`,
           pin: '1234',
-          cash: initialCash >= 0 ? initialCash : 30000,
+          cash: initialCash >= 0 ? toSafeInt(initialCash, 30000) : 30000,
           savings: 0,
           debt: 0,
           stockShares: {},
@@ -3785,17 +3134,19 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       saveMultipleStudentsToFirestore(prev.classCode, newStudentsList);
 
-      const { unique } = deduplicateStudents([...prev.students, ...newStudentsList]);
-      return {
-        ...prev,
-        students: unique
-      };
-    });
+      setState(cur => ({
+        ...cur,
+        students: deduplicateStudents([...cur.students, ...newStudentsList]).unique
+      }));
+    }
   };
 
   const createNumberedStudents = (count: number, initialCash: number = 30000) => {
     if (count <= 0) return;
-    setState(prev => {
+    // Build new students OUTSIDE the state updater: React StrictMode runs updaters twice, which
+    // previously created duplicate student documents (different Date.now() ids) in Firestore.
+    const prev = stateRef.current;
+    {
       let maxNum = prev.students.reduce((max, s) => Math.max(max, Number(s.number) || 0), 0);
       const newStudentsList: Student[] = [];
 
@@ -3809,7 +3160,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
           name: `${num}번 학생`,
           username: `student_${numStr}`,
           pin: '1234',
-          cash: initialCash >= 0 ? initialCash : 30000,
+          cash: initialCash >= 0 ? toSafeInt(initialCash, 30000) : 30000,
           savings: 0,
           debt: 0,
           stockShares: {},
@@ -3824,12 +3175,11 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       saveMultipleStudentsToFirestore(prev.classCode, newStudentsList);
 
-      const { unique } = deduplicateStudents([...prev.students, ...newStudentsList]);
-      return {
-        ...prev,
-        students: unique
-      };
-    });
+      setState(cur => ({
+        ...cur,
+        students: deduplicateStudents([...cur.students, ...newStudentsList]).unique
+      }));
+    }
   };
 
   const deleteStudent = async (studentId: string): Promise<boolean> => {
@@ -4008,7 +3358,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         shopItems: [...prev.shopItems, newItem]
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['shopItems']);
       return newState;
     });
   };
@@ -4019,7 +3369,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ...prev,
         shopItems: prev.shopItems.filter(item => item.id !== itemId)
       };
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['shopItems']);
       return newState;
     });
   };
@@ -4071,6 +3421,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       }
     }
 
+    const fixedIds = new Set<string>();
     const cleanedList: Student[] = unique.map(raw => {
       const safeCash = toSafeInt(raw.cash, 0);
       const safeSavings = toSafeInt(raw.savings, 0);
@@ -4084,6 +3435,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       if (JSON.stringify(raw.stockShares || {}) !== JSON.stringify(safeShares)) issues.push('소수점/잔여 주식 정리');
 
       if (issues.length > 0) {
+        fixedIds.add(raw.id);
         fixedCount++;
         details.push(`${raw.number}번 ${raw.name}: ${issues.join(', ')}`);
       }
@@ -4110,7 +3462,9 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
     if (classCode && cleanedList.length > 0) {
       try {
-        await saveMultipleStudentsToFirestore(classCode, cleanedList);
+        // Only rewrite students that actually needed fixing (avoids overwriting concurrent trades)
+        const toWrite = cleanedList.filter(st => fixedIds.has(st.id));
+        if (toWrite.length > 0) await syncMultipleStudentProfilesFromTeacher(classCode, toWrite);
       } catch (e) {
         console.warn('repairAllStudentBalancesConsistency sync error:', e);
       }
@@ -4190,7 +3544,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {}
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['scheduledScenarios']);
       return newState;
     });
 
@@ -4207,7 +3561,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newState));
       } catch (e) {}
-      syncClassToFirestore(newState);
+      persistClassFields(newState, ['scheduledScenarios']);
       return newState;
     });
   };
@@ -4353,7 +3707,13 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return { success: false, message: '올바른 학급 백업 JSON 파일 형식이 아닙니다.' };
       }
 
-      const cleanStudents = deduplicateStudents(incomingState.students.map(sanitizeStudent)).unique;
+      const importedAtMs = Date.now();
+      // Bump version + timestamp so every open device accepts the restored balances
+      const cleanStudents = deduplicateStudents(incomingState.students.map(sanitizeStudent)).unique.map(st => ({
+        ...st,
+        balanceVersion: (st.balanceVersion || 0) + 1000,
+        updatedAtMs: importedAtMs
+      }));
       const targetClassCode = incomingState.classCode || state.classCode || 'C-10001';
 
       const restoredState: ClassEconomyState = {
@@ -4435,6 +3795,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         initialUrlClassCode,
         lastActionError,
         clearLastActionError,
+        getLastActionError,
         refreshClassData,
         setRole,
         setCurrentStudentId,
