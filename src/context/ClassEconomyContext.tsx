@@ -2417,16 +2417,19 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         publishedRound: articleData.publishedRound || prev.currentRound,
         publishedAt: articleData.publishedAt || formattedDate,
         author: articleData.author?.trim() || (prev.teacherName ? `${prev.teacherName} 선생님` : '학급경제신문'),
-        isBreaking: !!articleData.isBreaking
+        isBreaking: !!articleData.isBreaking,
+        ...(articleData.publishAtMs ? { publishAtMs: articleData.publishAtMs } : {})
       };
 
       const existingArticles = prev.newsArticles || initialNewsArticles;
       const updatedArticles = [newArticle, ...existingArticles.filter(a => a.id !== newArticle.id)];
       const headline = newArticle.isBreaking ? `🚨 [속보] ${newArticle.title}` : `📢 ${newArticle.title}`;
       
+      const isScheduled = !!newArticle.publishAtMs && newArticle.publishAtMs > Date.now();
       const newState: ClassEconomyState = {
         ...prev,
-        newsMessage: headline,
+        // A scheduled article becomes the headline on students' screens at its time (see useVisibleNews)
+        newsMessage: isScheduled ? prev.newsMessage : headline,
         newsArticles: updatedArticles
       };
       persistClassFields(newState, ['newsMessage','newsArticles']);

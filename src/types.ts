@@ -106,6 +106,7 @@ export interface NewsArticle {
   publishedAt: string;
   author?: string;
   isBreaking?: boolean;
+  publishAtMs?: number; // 예약 발행: 이 시각 전에는 학생에게 보이지 않음
 }
 
 export interface ScheduledRoundScenario {

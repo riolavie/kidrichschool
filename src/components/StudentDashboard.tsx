@@ -6,7 +6,7 @@ import { StockModal } from './StockModal';
 import { RebalanceModal } from './RebalanceModal';
 import { StudentPinModal } from './StudentPinModal';
 import { StudentAssetTable } from './StudentAssetTable';
-import { NewsletterViewer } from './NewsletterViewer';
+import { NewsletterViewer, useVisibleNews } from './NewsletterViewer';
 import { RepayDebtModal } from './RepayDebtModal';
 
 export const StudentDashboard: React.FC = () => {
@@ -24,6 +24,7 @@ export const StudentDashboard: React.FC = () => {
     lastActionError, getLastActionError,
     clearLastActionError
   } = useClassEconomy();
+  const { articles: visibleNews, headline: newsHeadline } = useVisibleNews();
 
   const [activeTab, setActiveTab] = useState<'dashboard' | 'newsletter' | 'asset_history' | 'shop' | 'lessons' | 'leaderboard' | 'profile'>('dashboard');
 
@@ -289,7 +290,7 @@ export const StudentDashboard: React.FC = () => {
             </span>
             <div className="ticker-wrap flex-1 min-w-0">
               <div className="ticker font-medium text-xs tracking-wide text-stone-200 truncate">
-                {state.newsMessage}
+                {newsHeadline}
               </div>
             </div>
           </div>
@@ -407,9 +408,9 @@ export const StudentDashboard: React.FC = () => {
           >
             <span className="material-symbols-outlined text-[18px]">newspaper</span>
             학급 뉴스레터
-            {(state.newsArticles?.length || 0) > 0 && (
+            {(visibleNews?.length || 0) > 0 && (
               <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold ${activeTab === 'newsletter' ? 'bg-amber-400 text-[#1a1a1a]' : 'bg-stone-200 text-[#1a1a1a]'}`}>
-                {state.newsArticles?.length}
+                {visibleNews?.length}
               </span>
             )}
           </button>
@@ -795,9 +796,9 @@ export const StudentDashboard: React.FC = () => {
                   </button>
                 </div>
 
-                {(state.newsArticles && state.newsArticles.length > 0) ? (
+                {(visibleNews && visibleNews.length > 0) ? (
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-                    {state.newsArticles.slice(0, 3).map((art) => (
+                    {visibleNews.slice(0, 3).map((art) => (
                       <div
                         key={art.id}
                         onClick={() => setActiveTab('newsletter')}

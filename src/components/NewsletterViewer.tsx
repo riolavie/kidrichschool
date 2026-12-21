@@ -1,6 +1,31 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useClassEconomy } from '../context/ClassEconomyContext';
 import { NewsArticle, StockInfo } from '../types';
+
+const articleTimeMs = (a: NewsArticle) => a.publishAtMs ?? (Date.parse(String(a.publishedAt || '').replace(' ', 'T')) || 0);
+
+/**
+ * Student view of the news: hides scheduled articles until their time (re-checked every 20s) and
+ * shows a just-released scheduled article as the headline if it is the newest article.
+ */
+export function useVisibleNews(): { articles: NewsArticle[]; headline: string } {
+  const { state } = useClassEconomy();
+  const [now, setNow] = useState(() => Date.now());
+  const hasScheduled = (state.newsArticles || []).some(a => a.publishAtMs && a.publishAtMs > now);
+  useEffect(() => {
+    if (!hasScheduled) return;
+    const id = setInterval(() => setNow(Date.now()), 20000);
+    return () => clearInterval(id);
+  }, [hasScheduled]);
+  return useMemo(() => {
+    const articles = (state.newsArticles || []).filter(a => !a.publishAtMs || a.publishAtMs <= now);
+    const newest = articles.reduce<NewsArticle | null>((m, a) => (!m || articleTimeMs(a) > articleTimeMs(m) ? a : m), null);
+    const headline = newest?.publishAtMs
+      ? (newest.isBreaking ? `🚨 [속보] ${newest.title}` : `📢 ${newest.title}`)
+      : state.newsMessage;
+    return { articles, headline };
+  }, [state.newsArticles, state.newsMessage, now]);
+}
 
 interface NewsletterViewerProps {
   onOpenStockModal?: (stockId: string) => void;
@@ -14,14 +39,15 @@ export const NewsletterViewer: React.FC<NewsletterViewerProps> = ({
   onClose
 }) => {
   const { state } = useClassEconomy();
+  const { articles: visibleArticles } = useVisibleNews();
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedRound, setSelectedRound] = useState<number | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeArticle, setActiveArticle] = useState<NewsArticle | null>(null);
 
   const articles: NewsArticle[] = useMemo(() => {
-    return state.newsArticles || [];
-  }, [state.newsArticles]);
+    return visibleArticles;
+  }, [visibleArticles]);
 
   const filteredArticles = useMemo(() => {
     return articles.filter(article => {

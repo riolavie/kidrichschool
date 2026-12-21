@@ -26,6 +26,7 @@ export const TeacherNewsletterManager: React.FC = () => {
   const [author, setAuthor] = useState(state.teacherName ? `${state.teacherName} 선생님` : '학급경제신문');
   const [summary, setSummary] = useState('');
   const [content, setContent] = useState('');
+  const [publishAt, setPublishAt] = useState(''); // datetime-local; empty = publish now
 
   const [editingArticle, setEditingArticle] = useState<NewsArticle | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
@@ -133,6 +134,11 @@ export const TeacherNewsletterManager: React.FC = () => {
     }
 
     const selectedStock = state.stocks.find(s => s.id === selectedStockId);
+    const publishAtMs = publishAt ? new Date(publishAt).getTime() : 0;
+    if (publishAt && !(publishAtMs > Date.now())) {
+      alert('예약 시각은 지금보다 뒤여야 합니다.');
+      return;
+    }
 
     publishNewsArticle({
       title: title.trim(),
@@ -143,10 +149,14 @@ export const TeacherNewsletterManager: React.FC = () => {
       relatedStockName: selectedStock ? selectedStock.name : undefined,
       impact,
       isBreaking,
-      author: author.trim() || (state.teacherName ? `${state.teacherName} 선생님` : '학급경제신문')
+      author: author.trim() || (state.teacherName ? `${state.teacherName} 선생님` : '학급경제신문'),
+      ...(publishAtMs ? { publishAtMs, publishedAt: publishAt.replace('T', ' ') } : {})
     });
 
-    setSuccessToast('🎉 뉴스가 성공적으로 배급되었습니다! 모든 학생 화면에 실시간 전달됩니다.');
+    setSuccessToast(publishAtMs
+      ? `⏰ ${publishAt.replace('T', ' ')}에 학생 화면에 공개되도록 예약했습니다.`
+      : '🎉 뉴스가 성공적으로 배급되었습니다! 모든 학생 화면에 실시간 전달됩니다.');
+    setPublishAt('');
     setTimeout(() => setSuccessToast(null), 4000);
 
     // Reset Form
@@ -347,6 +357,27 @@ export const TeacherNewsletterManager: React.FC = () => {
           />
         </div>
 
+        {/* Scheduled publish */}
+        <div>
+          <label htmlFor="news-publish-at" className="block text-xs font-bold text-[#1a1a1a] mb-1">
+            ⏰ 예약 발행 시각 (선택 — 비워 두면 즉시 배급)
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id="news-publish-at"
+              type="datetime-local"
+              value={publishAt}
+              onChange={e => setPublishAt(e.target.value)}
+              className="px-3 py-2 bg-white border border-[#1a1a1a]/20 rounded-2xs text-xs text-[#1a1a1a] focus:border-[#1a1a1a] focus:ring-0"
+            />
+            {publishAt && (
+              <button type="button" onClick={() => setPublishAt('')} className="text-xs font-bold text-stone-500 hover:underline">
+                예약 취소
+              </button>
+            )}
+          </div>
+        </div>
+
         {/* Row 4: Full Content */}
         <div>
           <label className="block text-xs font-bold text-[#1a1a1a] mb-1">
@@ -371,8 +402,8 @@ export const TeacherNewsletterManager: React.FC = () => {
             type="submit"
             className="px-6 py-2.5 bg-[#1a1a1a] hover:bg-stone-800 text-white font-bold text-sm rounded-2xs shadow-xs transition-colors flex items-center gap-1.5"
           >
-            <span className="material-symbols-outlined text-[18px]">send</span>
-            전체 학생에게 즉시 뉴스 배급하기
+            <span className="material-symbols-outlined text-[18px]">{publishAt ? 'schedule_send' : 'send'}</span>
+            {publishAt ? '예약 발행하기' : '전체 학생에게 즉시 뉴스 배급하기'}
           </button>
         </div>
       </form>
@@ -420,6 +451,11 @@ export const TeacherNewsletterManager: React.FC = () => {
                       {article.impact === 'negative' && (
                         <span className="bg-rose-100 text-rose-800 font-bold text-[10px] px-1.5 py-0.5 rounded-2xs border border-rose-200">
                           악재 ▼
+                        </span>
+                      )}
+                      {article.publishAtMs && article.publishAtMs > Date.now() && (
+                        <span className="bg-indigo-100 text-indigo-800 font-bold text-[10px] px-1.5 py-0.5 rounded-2xs border border-indigo-200">
+                          ⏰ 예약됨 (학생에게 아직 안 보임)
                         </span>
                       )}
                       <span className="text-[#1a1a1a]/50">
