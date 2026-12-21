@@ -89,6 +89,7 @@ interface ClassEconomyContextType {
   lastActionError: string | null;
   clearLastActionError: () => void;
   getLastActionError: () => string | null;
+  setWatchRoster: (on: boolean) => void;
   refreshClassData: () => Promise<boolean>;
   setRole: (role: UserRole) => void;
   setCurrentStudentId: (id: string) => void;
@@ -528,6 +529,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
     return null;
   });
   const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
+  const [watchRoster, setWatchRoster] = useState(false);
   // Super-admin rights come only from a verified Firebase Auth session (never from browser storage)
   const isSuperAdminSession = isSuperAdminUser(authUser);
   const [isCloudConnected, setIsCloudConnected] = useState<boolean>(true);
@@ -1439,8 +1441,9 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
   // 3. Teacher real-time roster listener.
   // Replaces the old 3-minute polling: student trades now show on the teacher dashboard within ~1s,
   // and Firestore only bills reads for the student documents that actually changed.
+  // Students get it only while their ranking tab is open: every trade costs one read per watching device.
   useEffect(() => {
-    if (role !== 'teacher' || !state.classCode) return;
+    if (!state.classCode || !authUser || !(role === 'teacher' || (role === 'student' && watchRoster))) return;
     const classCode = state.classCode;
     const unsub = subscribeToStudents(classCode, (remoteStudents) => {
       if (!Array.isArray(remoteStudents) || remoteStudents.length === 0) return;
@@ -1456,7 +1459,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       });
     }, () => setIsCloudConnected(false));
     return () => unsub();
-  }, [role, state.classCode, authUser?.uid]);
+  }, [role, state.classCode, authUser?.uid, watchRoster]);
 
   const currentStudent = useMemo(() => {
     if (!currentStudentId) return undefined;
@@ -3586,6 +3589,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         lastActionError,
         clearLastActionError,
         getLastActionError,
+        setWatchRoster,
         refreshClassData,
         setRole,
         setCurrentStudentId,

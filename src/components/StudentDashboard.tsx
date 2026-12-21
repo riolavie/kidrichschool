@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useClassEconomy } from '../context/ClassEconomyContext';
 import { SendMoneyModal } from './SendMoneyModal';
 import { SavingsModal } from './SavingsModal';
@@ -27,6 +27,12 @@ export const StudentDashboard: React.FC = () => {
   const { articles: visibleNews, headline: newsHeadline } = useVisibleNews();
 
   const [activeTab, setActiveTab] = useState<'dashboard' | 'newsletter' | 'asset_history' | 'shop' | 'lessons' | 'leaderboard' | 'profile'>('dashboard');
+  const { setWatchRoster } = useClassEconomy();
+  // Live classmates' assets while the ranking is on screen
+  useEffect(() => {
+    setWatchRoster(activeTab === 'leaderboard');
+    return () => setWatchRoster(false);
+  }, [activeTab]);
 
   // Modals state
   const [isSendMoneyOpen, setIsSendMoneyOpen] = useState(false);
