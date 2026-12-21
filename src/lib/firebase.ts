@@ -2585,7 +2585,11 @@ export async function runAtomicUndoSettlement(
       depositInterestRate: last.prevDepositRate,
       newsMessage: last.prevNewsMessage,
       stocks: last.prevStocks,
-      scheduledScenarios: last.prevScenarios
+      // The undone scheduled run was 'executing' when captured; mark it cancelled so the teacher decides
+      // (re-save its time or press "지금 즉시 실행") instead of it being stuck or silently re-running.
+      scheduledScenarios: (last.prevScenarios || []).map((sc: ScheduledRoundScenario) =>
+        sc.status === 'executing' ? { ...sc, status: 'cancelled', updatedAt: new Date().toISOString() } : sc
+      )
     };
     await setDoc(
       classRef,
@@ -2938,7 +2942,10 @@ export async function claimScheduledScenarioExecution(
       if (idx === -1) return { claimed: false as const };
 
       const target = scenarios[idx];
-      if (target.status !== 'pending') return { claimed: false as const };
+      // A run that died mid-way (tab closed / undone) leaves 'executing' forever: treat it as runnable after a while.
+      const staleExecuting = target.status === 'executing' && isStaleExecuting(target);
+      const runnable = target.status === 'pending' || staleExecuting || (forceManualTrigger && target.status !== 'executing');
+      if (!runnable) return { claimed: false as const };
       if (!forceManualTrigger && Date.now() < target.scheduledAtMs) return { claimed: false as const };
 
       // Avoid double advancing past targetRound if already reached
@@ -2970,6 +2977,12 @@ export async function claimScheduledScenarioExecution(
     console.warn('claimScheduledScenarioExecution error:', err);
     return { claimed: false };
   }
+}
+
+export const SCENARIO_EXECUTING_STALE_MS = 2 * 60 * 1000;
+export function isStaleExecuting(sc: ScheduledRoundScenario): boolean {
+  const t = Date.parse(sc.updatedAt || '');
+  return !Number.isFinite(t) || Date.now() - t > SCENARIO_EXECUTING_STALE_MS;
 }
 
 export async function resetScheduledScenarioToPending(classCode: string, scenarioId: string): Promise<void> {

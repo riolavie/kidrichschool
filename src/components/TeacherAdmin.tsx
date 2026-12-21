@@ -289,7 +289,8 @@ export const TeacherAdmin: React.FC = () => {
         newsMessage: scheduleDraftNews.trim() || `Round ${activeTargetRound} 예약 시나리오가 시작되었습니다!`,
         newsArticleTitle: scheduleDraftNewsTitle.trim() || `Round ${activeTargetRound} 경제 속보`,
         executeSettlementOnTrigger: scheduleDraftExecuteSettlement,
-        status: existingScheduleForSlot?.status === 'executed' ? 'pending' : (existingScheduleForSlot?.status || 'pending')
+        // Saving a time (re)arms the slot, whatever state it was left in
+        status: 'pending'
       });
       if (res.success) {
         setScheduleAutoSaveStatus('saved');
@@ -2283,7 +2284,11 @@ export const TeacherAdmin: React.FC = () => {
                             ? '예약됨'
                             : slotItem?.status === 'executed'
                             ? '완료됨'
-                            : slotItem?.status === 'failed'
+                            : slotItem?.status === 'executing'
+                            ? '실행 중'
+                            : slotItem?.status === 'cancelled'
+                            ? '취소됨'
+                            : (slotItem?.status as string) === 'failed'
                             ? '오류'
                             : '미설정'}
                         </span>

@@ -50,6 +50,7 @@ import {
   runAtomicFineOrReward,
   claimScheduledScenarioExecution,
   resetScheduledScenarioToPending,
+  isStaleExecuting,
   runAtomicUndoSettlement,
   updateClassFieldsInFirestore,
   runAtomicStudentCouponRequest,
@@ -3379,6 +3380,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       const claim = await claimScheduledScenarioExecution(curState.classCode, scenario.id, forceManual);
       if (!claim.claimed && !claim.fallbackToLocal) {
+        if (forceManual) setLastActionError('예약 시나리오를 실행하지 못했습니다. 이미 실행 중이거나 지난 라운드입니다. 잠시 후 다시 시도해 주세요.');
         return false;
       }
 
@@ -3436,7 +3438,7 @@ export const ClassEconomyProvider: React.FC<{ children: React.ReactNode }> = ({ 
       const cur = stateRef.current;
       const now = Date.now();
       const dueList = (cur.scheduledScenarios || [])
-        .filter(s => s.status === 'pending' && s.scheduledAtMs <= now && s.targetRound > cur.currentRound)
+        .filter(s => (s.status === 'pending' || (s.status === 'executing' && isStaleExecuting(s))) && s.scheduledAtMs <= now && s.targetRound > cur.currentRound)
         .sort((a, b) => a.scheduledAtMs - b.scheduledAtMs);
 
       if (dueList.length > 0) {
